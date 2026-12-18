@@ -20,7 +20,7 @@
 /_____/\__,_/ /___/\__, /_/ /_/\____/\__,_/_/ /_/\__,_/   
                   /____/
   AD & Entra Attack-Path Analysis
-  v0.5.5.1 | MAP: collect → search → analyze   ·   ASSESS: scan → report
+  v0.5.5.2 | MAP: collect → search → analyze   ·   ASSESS: scan → report
 
 Restored 27 options from previous session.
 Type 'help' or '?' for commands · a bare verb (collect · analyze · scan · report · search) shows its subcommands · add 'run' to launch (analyze run) or a subcommand (analyze paths, search info)
@@ -62,6 +62,9 @@ replacing it.
   point it at a project folder, go.
 - **Interoperable** — import/export BloodHound `.zip` and AzureHound `.json`;
   export attack-path graphics as SVG / PNG / Mermaid / DOT.
+- **Scriptable** — every command also runs headlessly as a one-liner
+  (`lazyhound -e "analyze run" --json`) with stable exit codes, so it drops into
+  pipelines, CI, and AI agents. The interactive REPL is unchanged.
 
 ---
 
@@ -76,6 +79,7 @@ replacing it.
 - [Quick start](#quick-start)
 - [Authentication](#authentication)
 - [The interactive shell](#the-interactive-shell)
+- [Running headlessly (scripts & AI)](#running-headlessly-scripts--ai)
 - [Command reference](#command-reference)
 - [Realm scoping (forests & tenants)](#realm-scoping-forests--tenants)
 - [Data interoperability](#data-interoperability)
@@ -365,7 +369,7 @@ unedited (or deleted) template reproduces the original report exactly.
 
 ## What it finds
 
-The complete finding inventory: **33 graph checks** (`analyze`) and **75 live
+The complete finding inventory: **33 graph checks** (`analyze`) and **76 live
 checks** (`scan`).
 
 ### Analyze — attack-graph findings (33)
@@ -422,7 +426,7 @@ checks** (`scan`).
 - Administrative-unit-scoped privileged roles
 - Hybrid-sync paths (synced on-prem user holding a privileged Entra role)
 
-### Scan — live security findings (75, across 11 categories)
+### Scan — live security findings (76, across 11 categories)
 
 **ADCS (14)** — ESC1 (`adcs_001`), ESC3 (`adcs_002`), ESC8 web enrollment (`adcs_003`), ESC4/5/7 ACL audit (`adcs_004`), ESC2 any-purpose/SubCA (`adcs_005`), ESC6 `EDITF_ATTRIBUTESUBJECTALTNAME2` (`adcs_006`), ESC9 no-security-extension (`adcs_007`), ESC11 unencrypted RPC (`adcs_008`), ESC13 issuance-policy (`adcs_009`), ESC14 weak mappings (`adcs_010`), ESC15 schema-v1 (`adcs_011`), long cert validity (`adcs_012`), CA CRL advisory (`adcs_013`), **CertiGhost CVE-2026-54121 advisory** (`adcs_014`)
 
@@ -579,6 +583,9 @@ report run                                # analyze report — red/blue attack p
 report run --type scan --format pdf       # the scan findings as a PDF
 ```
 
+> Every command above also runs as a non-interactive one-liner for scripts and
+> AI — see [Running headlessly](#running-headlessly-scripts--ai).
+
 ## Authentication
 
 `collect run`, `collect crawl`, and `scan run` all support the same three,
@@ -590,6 +597,12 @@ the others:
 | **Password** | `options password=<pw>` | NTLM (or SIMPLE) bind. |
 | **Pass-the-hash** | `options nthash=<hash>` | Bare 32-hex NT hash or a full `LM:NT` pair. Forces an NTLM bind. |
 | **Kerberos** | `options ccache=<file>` | Uses a credential cache (TGT). Forces GSSAPI. |
+
+For non-interactive runs you don't have to pre-set the secret via `options`:
+`collect run` and `scan run` also accept it as a flag (`--password` /
+`--nthash`), read `$LAZYHOUND_PASSWORD` / `$LAZYHOUND_NTHASH` from the
+environment, and — at an interactive terminal — prompt for it (hidden) when it's
+omitted. See [Running headlessly](#running-headlessly-scripts--ai).
 
 **Kerberos details:** obtain a TGT first (e.g. `kinit`, or impacket's
 `getTGT.py`) and point `ccache` at the resulting cache file. LazyHound connects
@@ -618,6 +631,60 @@ launching is explicit — you run the primary action with `run` (`analyze run`,
   `analyze run` launches. Open attribute search is `search custom <filter>`.
 
 The banner reverse-dissolves into view on launch and on `version`.
+
+## Running headlessly (scripts & AI)
+
+Everything the REPL does also runs as a **one-shot command**, so LazyHound drops
+straight into scripts, pipelines, and AI agents — no interactive session to keep
+alive. Use the exact command you'd type at the prompt, wrapped in `exec` (or
+`-e` for short):
+
+```bash
+lazyhound -e "collect run --dc 10.0.0.10 --domain corp.local --username administrator"
+lazyhound -e "analyze run"
+lazyhound exec "search info administrator"     # quote when a value has spaces
+lazyhound exec collect run                     # bare tokens work too
+```
+
+Headless-only flags go **outside** the quotes, on the `lazyhound` command
+itself; the quoted part is the interactive command, verbatim:
+
+| Flag | Effect |
+|---|---|
+| `--project <dir>` | Project folder to run against (default: discover from cwd) |
+| `--collection <id>` | Operate on a specific collection (default: the active / last-collected one) |
+| `--json` | Emit structured JSON on **stdout**; human/progress output goes to stderr |
+| `--fail-on <sev>` | Exit non-zero (4) if a finding at or above `<sev>` is produced (CI gating) |
+| `--quiet` | Suppress the banner / progress chrome |
+| `-c/--config`, `-p/--profile` | Same as the interactive config flags |
+
+```bash
+lazyhound --json exec "analyze run" | jq '.data.findings | length'   # structured output
+lazyhound --fail-on high exec "analyze run"                          # exit 4 if HIGH+ found
+lazyhound commands --json                                            # discover verbs/subcommands
+```
+
+**Secrets.** `collect run` / `scan run` take `--password` / `--nthash` on the
+command line, but for scripts prefer the environment — set `$LAZYHOUND_PASSWORD`
+(or `$LAZYHOUND_NTHASH`) and omit the flag. At an interactive terminal an
+omitted secret is prompted for (hidden); piped / non-TTY it exits `3` naming what
+to supply, never hanging.
+
+**Exit codes** (stable, for scripts & CI):
+
+| Code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | Usage / argument error |
+| `2` | Runtime error (connection failed, collection missing, parse error) |
+| `3` | A prompt was required but stdin is non-interactive — pass the missing flag/variable |
+| `4` | `--fail-on` threshold met |
+
+`collect run` exposes short and long forms for every connection flag — e.g.
+`-D/--dc`, `-d/--domain`, `-u/--username`, `-a/--auth`, `-t/--timeout`
+(connect), `-q/--query-timeout` (per-operation) — so a full collection fits on
+one line. `--json` currently covers `analyze`, `scan`, and `report`; the REPL is
+untouched — `exec`/`-e` is simply a second front door into the same engine.
 
 ## Command reference
 

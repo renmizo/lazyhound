@@ -7,11 +7,20 @@ import logging
 from .registry import register_check
 from lazyhound.finder.finder_models import CheckCategory, Finding, MitreAttack, Remediation, Severity
 from lazyhound.finder.finder_utils import resolve_ip
+from lazyhound.finder.parsers import (
+    ACCESS_ALLOWED_ACE,
+    ACCESS_ALLOWED_OBJECT_ACE,
+    ADS_RIGHT_DS_CONTROL_ACCESS,
+    GENERIC_ALL,
+    is_admin_sid,
+    parse_security_descriptor,
+)
 
 _adcs_logger = logging.getLogger(__name__)
 
 # Key PKIENROLLMENT flags
 CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT = 0x1
+CT_FLAG_PEND_ALL_REQUESTS = 0x2  # msPKI-Enrollment-Flag: manager approval required
 CT_FLAG_NO_SECURITY_EXTENSION = 0x80000
 # EKU OIDs
 CLIENT_AUTH = "1.3.6.1.5.5.7.3.2"
@@ -40,6 +49,86 @@ def _attr_list(obj: dict, key: str) -> list[str]:
     return v
 
 
+# ── enrollability gating (shared by ESC1/ESC2/ESC3) ─────────────────────────
+#
+# A template that merely *looks* dangerous is not a live vulnerability unless it
+# is actually enrollable: published on a CA, not gated behind manager approval,
+# and enrollable by a low-privilege principal.  Gates we cannot evaluate from the
+# collected data (no CA objects → can't confirm publication; no/invalid security
+# descriptor → can't confirm enroll rights) do NOT fail the template — we keep
+# the finding rather than hide a real escalation behind missing data.
+
+# Certificate-Enrollment / Certificate-AutoEnrollment extended-right GUIDs.
+_ENROLL_RIGHT_GUIDS = {
+    "0e10c968-78fb-11d2-90d4-00c04f79dc55",  # Certificate-Enrollment
+    "a05b8cc2-17bc-4802-a710-e7c15ab866a2",  # Certificate-AutoEnrollment
+}
+
+
+def _published_template_cns(ctx) -> set[str]:
+    """Lowercased cn of every template published by any enterprise CA."""
+    published: set[str] = set()
+    for ca in ctx.get_enrollment_services():
+        names = ca.get("certificateTemplates") or []
+        if isinstance(names, str):
+            names = [names]
+        for n in names:
+            published.add(str(n).lower())
+    return published
+
+
+def _requires_manager_approval(tpl: dict) -> bool:
+    return bool(int(tpl.get("msPKI-Enrollment-Flag", 0) or 0) & CT_FLAG_PEND_ALL_REQUESTS)
+
+
+def _unprivileged_can_enroll(tpl: dict, domain_sid: str) -> bool | None:
+    """True/False if a non-Tier-Zero principal holds Enroll; None if indeterminate.
+
+    Mirrors the analyzer (``_adcs_enroller_privileged``): an ESC template is an
+    escalation whenever *any* principal that is not already Tier Zero can enroll
+    — Domain Users, Domain Computers, Authenticated Users, AND custom groups
+    (e.g. "All Staff") or individual accounts. Only enrollment restricted to
+    Tier-Zero admins (Domain/Enterprise Admins, Administrators, SYSTEM) is not an
+    escalation. This keeps the finding broad on purpose (spec anti-goal: when in
+    doubt about enroll rights, keep the finding).
+
+    None means the security descriptor is absent or unparseable — the caller must
+    treat that as "can't confirm", not "no enroll right".
+    """
+    sd_raw = tpl.get("nTSecurityDescriptor")
+    if not isinstance(sd_raw, bytes):
+        return None
+    sd = parse_security_descriptor(sd_raw)
+    if not sd:
+        return None
+    for ace in sd.dacl:
+        if ace.ace_type not in (ACCESS_ALLOWED_ACE, ACCESS_ALLOWED_OBJECT_ACE):
+            continue
+        if is_admin_sid(ace.sid, domain_sid):
+            continue
+        mask = ace.access_mask
+        if mask & GENERIC_ALL:
+            return True
+        if mask & ADS_RIGHT_DS_CONTROL_ACCESS:
+            obj = (ace.object_type or "").lower()
+            if obj == "" or obj in _ENROLL_RIGHT_GUIDS:
+                return True
+    return False
+
+
+def _is_enrollable(tpl: dict, published_cns: set[str], domain_sid: str) -> tuple[bool, list[str]]:
+    """Return (enrollable, reasons_not_enrollable). Indeterminate gates don't fail."""
+    reasons: list[str] = []
+    cn = (tpl.get("cn") or "").lower()
+    if published_cns and cn not in published_cns:
+        reasons.append("not published")
+    if _requires_manager_approval(tpl):
+        reasons.append("requires manager approval")
+    if _unprivileged_can_enroll(tpl, domain_sid) is False:
+        reasons.append("no unprivileged enroll right")
+    return (not reasons, reasons)
+
+
 # ── adcs_001: vulnerable certificate templates (ESC1-like) ──────────────────
 
 
@@ -53,8 +142,10 @@ def _attr_list(obj: dict, key: str) -> list[str]:
 def check_esc1_templates(ctx) -> list[Finding]:
     findings: list[Finding] = []
     templates = ctx.get_certificate_templates()
+    published = _published_template_cns(ctx)
 
-    vulnerable = []
+    vulnerable: list[str] = []   # enrollable → live ESC1
+    latent: list[str] = []       # ESC1-shaped but not currently enrollable
     for tpl in templates:
         # ESC1 requires CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT
         name_flag = int(tpl.get("msPKI-Certificate-Name-Flag", 0) or 0)
@@ -64,36 +155,68 @@ def check_esc1_templates(ctx) -> list[Finding]:
         ekus = _attr_list(tpl, "pKIExtendedKeyUsage")
         ra_sig = int(tpl.get("msPKI-RA-Signature", 0) or 0)
 
-        # ESC1: enrollee supplies SAN + client auth EKU + no manager approval
+        # ESC1 shape: enrollee supplies SAN + client auth EKU + no RA signature
         has_dangerous_eku = not ekus or any(e in DANGEROUS_EKUS for e in ekus)
-        if has_dangerous_eku and ra_sig == 0:
+        if not (has_dangerous_eku and ra_sig == 0):
+            continue
+
+        enrollable, reasons = _is_enrollable(tpl, published, ctx.domain_sid)
+        if enrollable:
             vulnerable.append(name)
+        else:
+            latent.append(f"{name} — {', '.join(reasons)}")
 
-    if not vulnerable:
-        return findings
+    mitre = MitreAttack(
+        "T1649", "Steal or Forge Authentication Certificates",
+        "Credential Access",
+        known_tools=("Certify", "Certipy", "ForgeCert"),
+    )
 
-    findings.append(Finding(
-        title=f"ESC1: {len(vulnerable)} Vulnerable Certificate Template(s)",
-        description=(
-            "Templates allow enrollees to specify a Subject Alternative Name (SAN) "
-            "with a client authentication EKU and no manager approval.  An attacker "
-            "can request a certificate as any user, including Domain Admin."
-        ),
-        severity=Severity.CRITICAL,
-        category=CheckCategory.ADCS,
-        check_id="adcs_001",
-        affected_objects=vulnerable,
-        mitre=MitreAttack(
-            "T1649", "Steal or Forge Authentication Certificates",
-            "Credential Access",
-            known_tools=("Certify", "Certipy", "ForgeCert"),
-        ),
-        remediation=Remediation(
-            "Remove CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT or require manager approval",
-            reference_url="https://posts.specterops.io/certified-pre-owned-d95910965cd2",
-            effort="medium",
-        ),
-    ))
+    if vulnerable:
+        findings.append(Finding(
+            title=f"ESC1: {len(vulnerable)} Vulnerable Certificate Template(s)",
+            description=(
+                "Templates allow enrollees to specify a Subject Alternative Name (SAN) "
+                "with a client authentication EKU and no manager approval.  An attacker "
+                "can request a certificate as any user, including Domain Admin."
+            ),
+            severity=Severity.CRITICAL,
+            category=CheckCategory.ADCS,
+            check_id="adcs_001",
+            affected_objects=vulnerable,
+            mitre=mitre,
+            remediation=Remediation(
+                "Remove CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT or require manager approval",
+                reference_url="https://posts.specterops.io/certified-pre-owned-d95910965cd2",
+                effort="medium",
+            ),
+        ))
+
+    if latent:
+        findings.append(Finding(
+            title=f"ESC1 (latent): {len(latent)} misconfigured but not currently enrollable template(s)",
+            description=(
+                "Templates match the ESC1 shape (enrollee-supplied SAN + client auth "
+                "EKU + no RA signature) but are not currently exploitable because they "
+                "fail an enrollability gate (not published to a CA, require manager "
+                "approval, or grant no low-privilege enroll right). They are latent "
+                "risk: a single configuration change (e.g. publishing the template) "
+                "would make them live. Each entry notes which gate(s) it failed."
+            ),
+            severity=Severity.LOW,
+            category=CheckCategory.ADCS,
+            check_id="adcs_001",
+            affected_objects=latent,
+            mitre=mitre,
+            remediation=Remediation(
+                "Review and remediate the template config (remove "
+                "CT_FLAG_ENROLLEE_SUPPLIES_SUBJECT or require manager approval) before "
+                "it is published or its enroll DACL is loosened",
+                reference_url="https://posts.specterops.io/certified-pre-owned-d95910965cd2",
+                effort="low",
+            ),
+        ))
+
     return findings
 
 
@@ -109,34 +232,65 @@ def check_esc1_templates(ctx) -> list[Finding]:
 )
 def check_esc3_templates(ctx) -> list[Finding]:
     templates = ctx.get_certificate_templates()
+    published = _published_template_cns(ctx)
 
-    names = []
+    names: list[str] = []
+    latent: list[str] = []
     for tpl in templates:
         ekus = _attr_list(tpl, "pKIExtendedKeyUsage")
-        if CERTIFICATE_REQUEST_AGENT in ekus:
-            names.append(tpl.get("displayName") or tpl.get("cn", "?"))
-    if not names:
-        return []
-    return [Finding(
-        title=f"ESC3: {len(names)} Enrollment Agent Template(s)",
-        description=(
-            "Templates with the Certificate Request Agent EKU allow enrolling "
-            "certificates on behalf of other users."
-        ),
-        severity=Severity.HIGH,
-        category=CheckCategory.ADCS,
-        check_id="adcs_002",
-        affected_objects=names,
-        mitre=MitreAttack(
-            "T1649", "Steal or Forge Authentication Certificates",
-            "Credential Access",
-            known_tools=("Certify", "Certipy"),
-        ),
-        remediation=Remediation(
-            "Restrict enrollment agent templates to specific authorized users",
-            effort="medium",
-        ),
-    )]
+        if CERTIFICATE_REQUEST_AGENT not in ekus:
+            continue
+        name = tpl.get("displayName") or tpl.get("cn", "?")
+        enrollable, reasons = _is_enrollable(tpl, published, ctx.domain_sid)
+        if enrollable:
+            names.append(name)
+        else:
+            latent.append(f"{name} — {', '.join(reasons)}")
+
+    mitre = MitreAttack(
+        "T1649", "Steal or Forge Authentication Certificates",
+        "Credential Access",
+        known_tools=("Certify", "Certipy"),
+    )
+    findings: list[Finding] = []
+    if names:
+        findings.append(Finding(
+            title=f"ESC3: {len(names)} Enrollment Agent Template(s)",
+            description=(
+                "Templates with the Certificate Request Agent EKU allow enrolling "
+                "certificates on behalf of other users."
+            ),
+            severity=Severity.HIGH,
+            category=CheckCategory.ADCS,
+            check_id="adcs_002",
+            affected_objects=names,
+            mitre=mitre,
+            remediation=Remediation(
+                "Restrict enrollment agent templates to specific authorized users",
+                effort="medium",
+            ),
+        ))
+    if latent:
+        findings.append(Finding(
+            title=f"ESC3 (latent): {len(latent)} enrollment agent template(s) not currently enrollable",
+            description=(
+                "Templates carry the Certificate Request Agent EKU but are not "
+                "currently enrollable by a low-privilege principal (not published, "
+                "require manager approval, or grant no low-privilege enroll right). "
+                "Each entry notes which gate(s) it failed."
+            ),
+            severity=Severity.LOW,
+            category=CheckCategory.ADCS,
+            check_id="adcs_002",
+            affected_objects=latent,
+            mitre=mitre,
+            remediation=Remediation(
+                "Restrict enrollment agent templates to specific authorized users "
+                "before they are published or their enroll DACL is loosened",
+                effort="low",
+            ),
+        ))
+    return findings
 
 
 # ── adcs_003: ADCS web enrollment (ESC8) ────────────────────────────────────
@@ -409,8 +563,10 @@ def check_esc2_templates(ctx) -> list[Finding]:
     as a subordinate CA (no EKU) regardless of original template intent.
     """
     templates = ctx.get_certificate_templates()
+    published = _published_template_cns(ctx)
 
     vulnerable: list[str] = []
+    latent: list[str] = []
     for tpl in templates:
         name = tpl.get("displayName") or tpl.get("cn", "?")
         ekus = _attr_list(tpl, "pKIExtendedKeyUsage")
@@ -428,35 +584,61 @@ def check_esc2_templates(ctx) -> list[Finding]:
             continue
 
         if ANY_PURPOSE in ekus or not ekus:
-            vulnerable.append(name)
+            enrollable, reasons = _is_enrollable(tpl, published, ctx.domain_sid)
+            if enrollable:
+                vulnerable.append(name)
+            else:
+                latent.append(f"{name} — {', '.join(reasons)}")
 
-    if not vulnerable:
-        return []
-
-    return [Finding(
-        title=f"ESC2: {len(vulnerable)} Any Purpose/SubCA Template(s)",
-        description=(
-            "Templates with the Any Purpose EKU or no EKU restrictions allow issued "
-            "certificates to be used for client authentication, code signing, or as "
-            "a subordinate CA. An attacker who can enroll can abuse these for "
-            "privilege escalation."
-        ),
-        severity=Severity.HIGH,
-        category=CheckCategory.ADCS,
-        check_id="adcs_005",
-        affected_objects=vulnerable,
-        mitre=MitreAttack(
-            "T1649", "Steal or Forge Authentication Certificates",
-            "Credential Access",
-            known_tools=("Certify", "Certipy"),
-        ),
-        remediation=Remediation(
-            "Restrict templates to specific EKUs (e.g., only Server Authentication) "
-            "and require manager approval for sensitive templates",
-            reference_url="https://posts.specterops.io/certified-pre-owned-d95910965cd2",
-            effort="medium",
-        ),
-    )]
+    mitre = MitreAttack(
+        "T1649", "Steal or Forge Authentication Certificates",
+        "Credential Access",
+        known_tools=("Certify", "Certipy"),
+    )
+    findings: list[Finding] = []
+    if vulnerable:
+        findings.append(Finding(
+            title=f"ESC2: {len(vulnerable)} Any Purpose/SubCA Template(s)",
+            description=(
+                "Templates with the Any Purpose EKU or no EKU restrictions allow issued "
+                "certificates to be used for client authentication, code signing, or as "
+                "a subordinate CA. An attacker who can enroll can abuse these for "
+                "privilege escalation."
+            ),
+            severity=Severity.HIGH,
+            category=CheckCategory.ADCS,
+            check_id="adcs_005",
+            affected_objects=vulnerable,
+            mitre=mitre,
+            remediation=Remediation(
+                "Restrict templates to specific EKUs (e.g., only Server Authentication) "
+                "and require manager approval for sensitive templates",
+                reference_url="https://posts.specterops.io/certified-pre-owned-d95910965cd2",
+                effort="medium",
+            ),
+        ))
+    if latent:
+        findings.append(Finding(
+            title=f"ESC2 (latent): {len(latent)} Any Purpose/SubCA template(s) not currently enrollable",
+            description=(
+                "Templates carry the Any Purpose EKU or no EKU restriction but are not "
+                "currently enrollable by a low-privilege principal (not published, "
+                "require manager approval, or grant no low-privilege enroll right). "
+                "Each entry notes which gate(s) it failed."
+            ),
+            severity=Severity.LOW,
+            category=CheckCategory.ADCS,
+            check_id="adcs_005",
+            affected_objects=latent,
+            mitre=mitre,
+            remediation=Remediation(
+                "Restrict templates to specific EKUs before they are published or "
+                "their enroll DACL is loosened",
+                reference_url="https://posts.specterops.io/certified-pre-owned-d95910965cd2",
+                effort="low",
+            ),
+        ))
+    return findings
 
 
 # ── adcs_006: ESC6 — EDITF_ATTRIBUTESUBJECTALTNAME2 advisory ──────────────

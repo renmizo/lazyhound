@@ -2,20 +2,66 @@
 
 from __future__ import annotations
 
+import json
+import shlex
+import sys
+
 import click
 
 from lazyhound import __version__
+from lazyhound.headless import run_headless
+
+_SEVERITIES = ["info", "low", "medium", "high", "critical"]
+_WORKFLOW_VERBS = ["collect", "analyze", "scan", "report", "search"]
 
 
 @click.group(invoke_without_command=True)
 @click.option("--config", "-c", default=None, help="Path to YAML config file")
 @click.option("--profile", "-p", default=None, help="Config profile name")
+@click.option("--project", default=None,
+              help="Project folder to run against (default: discover from cwd)")
+@click.option("--collection", default=None,
+              help="Collection id to operate on (overrides the active pointer)")
+@click.option("--json", "json_out", is_flag=True,
+              help="Emit structured JSON (supported commands); human output goes to stderr")
+@click.option("--fail-on", type=click.Choice(_SEVERITIES), default=None,
+              help="Exit non-zero (4) if a finding at or above this severity is produced")
+@click.option("--quiet", is_flag=True, help="Suppress progress/banner output")
+@click.option("-e", "--exec", "exec_cmd", default=None, metavar="COMMAND",
+              help='Run one interactive command non-interactively, '
+                   'e.g. -e "analyze run"')
 @click.pass_context
-def main(ctx: click.Context, config: str | None, profile: str | None) -> None:
-    """LazyHound – Active Directory & Entra attack-path analysis."""
+def main(ctx: click.Context, config: str | None, profile: str | None,
+         project: str | None, collection: str | None, json_out: bool,
+         fail_on: str | None, quiet: bool, exec_cmd: str | None) -> None:
+    """LazyHound – Active Directory & Entra attack-path analysis.
+
+    \b
+    Run with no subcommand to launch the interactive shell. To run one command
+    non-interactively (scripts and AI agents), use the exact command you'd type
+    at the prompt:
+      lazyhound exec "analyze run"        # or:  lazyhound -e "analyze run"
+      lazyhound exec collect run          # quote only when a value has spaces
+      lazyhound --json exec "analyze run" # headless flags go OUTSIDE the quotes
+    """
     ctx.ensure_object(dict)
     ctx.obj["config_path"] = config
     ctx.obj["profile"] = profile
+    ctx.obj["project"] = project
+    ctx.obj["collection"] = collection
+    ctx.obj["json_out"] = json_out
+    ctx.obj["fail_on"] = fail_on
+    ctx.obj["quiet"] = quiet
+
+    # -e is a shorthand for the `exec` subcommand; a real subcommand always
+    # takes precedence, so -e is honored only when none was invoked.
+    if exec_cmd is not None and ctx.invoked_subcommand is None:
+        try:
+            argv = shlex.split(exec_cmd)
+        except ValueError as e:
+            click.echo(f"Could not parse command: {e}", err=True)
+            ctx.exit(1)
+        ctx.exit(_run_exec(argv, ctx.obj))
 
     if ctx.invoked_subcommand is None:
         # Launch interactive shell
@@ -24,6 +70,94 @@ def main(ctx: click.Context, config: str | None, profile: str | None) -> None:
         from lazyhound.shell import InteractiveShell
         shell = InteractiveShell(config=cfg)
         shell.run()
+
+
+def _argv_from_tokens(tokens: tuple[str, ...]) -> list[str]:
+    """Normalize `exec`'s raw tokens to a REPL token list without double-parsing.
+
+    One token is the quoted-string form ("analyze run") and is shlex-split.
+    Many tokens mean the real shell already tokenized (and preserved any quoted
+    value as a single token), so they are used verbatim. May raise ``ValueError``
+    on unbalanced quotes in the one-token form.
+    """
+    if len(tokens) == 1:
+        return shlex.split(tokens[0])
+    return list(tokens)
+
+
+# Headless-only options that must precede `exec`. Deliberately excludes
+# --json and --profile/-p: those are ALSO valid interactive command flags
+# (e.g. `scan run --profile strict`, export/search `--json`), so inside the
+# command they belong to the command, not to lazyhound.
+_HEADLESS_ONLY_FLAGS = frozenset({
+    "--fail-on", "--collection", "--project", "--config", "--quiet",
+})
+
+
+def _run_exec(argv: list[str], obj: dict) -> int:
+    """Dispatch a normalized [verb, *rest] token list through run_headless."""
+    if not argv:
+        click.echo("exec: no command given", err=True)
+        return 1
+    # A headless-only flag placed after exec would otherwise be silently
+    # swallowed into the command (e.g. --fail-on would never gate). Diagnose it.
+    for tok in argv:
+        name = tok.split("=", 1)[0]
+        if name in _HEADLESS_ONLY_FLAGS:
+            click.echo(
+                f"{name} is a lazyhound option and must come before exec, "
+                f'e.g.  lazyhound {name} <value> exec "<command>"',
+                err=True,
+            )
+            return 1
+    return run_headless(
+        argv[0], argv[1:],
+        project=obj.get("project"),
+        config=obj.get("config_path"),
+        collection=obj.get("collection"),
+        json_out=obj.get("json_out", False),
+        fail_on=obj.get("fail_on"),
+        quiet=obj.get("quiet", False),
+    )
+
+
+@main.command(
+    "exec",
+    context_settings={"ignore_unknown_options": True, "allow_extra_args": True},
+)
+@click.argument("tokens", nargs=-1, type=click.UNPROCESSED)
+@click.pass_context
+def exec_command(ctx: click.Context, tokens: tuple[str, ...]) -> None:
+    """Run one interactive command non-interactively.
+
+    \b
+    The command is exactly what you'd type at the REPL prompt:
+      lazyhound exec collect run
+      lazyhound exec "search info --name 'John Smith'"
+    """
+    try:
+        argv = _argv_from_tokens(tokens)
+    except ValueError as e:
+        click.echo(f"Could not parse command: {e}", err=True)
+        sys.exit(1)
+    sys.exit(_run_exec(argv, ctx.obj))
+
+
+@main.command("commands")
+@click.option("--json", "json_out", is_flag=True, help="Emit the command tree as JSON")
+def commands_cmd(json_out: bool) -> None:
+    """List the workflow verbs and their subcommands (for discovery/automation)."""
+    from lazyhound.shell import WORKFLOW_VERBS, VERB_SUBCOMMANDS
+
+    verbs = [v for v in _WORKFLOW_VERBS if v in WORKFLOW_VERBS]
+    tree = {v: sorted(VERB_SUBCOMMANDS[v]) for v in verbs}
+    usage = 'run a command with:  lazyhound exec "<verb> <sub> …"'
+    if json_out:
+        click.echo(json.dumps({"verbs": verbs, "tree": tree, "usage": usage}, indent=2))
+    else:
+        for v in verbs:
+            click.echo(f"{v}: {', '.join(tree[v])}")
+        click.echo(f"\n{usage}")
 
 
 @main.command()

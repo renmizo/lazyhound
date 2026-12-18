@@ -6,6 +6,7 @@ tab completion, and Rich console output.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import readline
@@ -16,18 +17,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from rich import box
 from rich.console import Console
-from rich.panel import Panel
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 from rich.text import Text
 
 from lazyhound.config import Config
+from lazyhound.headless_errors import HeadlessPromptError
 from lazyhound.finder.finder_utils import _timed_prompt
 from lazyhound.formatting import (
     BANNER_LINES,
     VERSION_SUBTITLE,
+    clean_panel,
+    clean_table,
     pop_flag,
     pop_option,
     pop_top_skip,
@@ -87,7 +89,7 @@ _MAIN_GROUPS = [
 ]
 
 _COLLECT_COMMANDS = [
-    ("run", "[--stealth low|med|high] [--nodisabled] [--slim] [--adcs] [--network]", "Run LDAP collection from DC (--adcs/--network chain enrichment after)"),
+    ("run", "[-D/--dc host] [-d/--domain fqdn] [-u/--username user] [-p/--password pw | -H/--nthash hash | -k/--ccache file] [-a/--auth ntlm|kerberos|simple] [-P/--port n] [-t/--timeout secs] [-q/--query-timeout secs] [-s/--stealth low|med|high] [-A/--all] [-C/--adcs] [-n/--network] [-N/--nodisabled] [-S/--slim]", "Run LDAP collection from DC (secret via flag, $LAZYHOUND_PASSWORD, or prompt; --adcs/--network/-A chain enrichment)"),
     ("crawl", "[--targets all|dcs|servers|workstations] [--batch-size N]", "Session + local group enumeration via SMB"),
     ("adcs", "", "CA-host ADCS enrichment (ESC6/7/8/11) of the loaded collection"),
     ("clear", "--sessions | --local-admins | --adcs | --all", "Strip crawl-derived data from collection"),
@@ -310,9 +312,22 @@ def parse_command(line: str) -> Parsed:
 class InteractiveShell:
     """LazyHound interactive REPL."""
 
-    def __init__(self, config: Config | None = None):
+    def __init__(self, config: Config | None = None, interactive: bool = True):
         self.config = config or Config.load()
         self._history_path = Path.home() / ".lazyhound_history"
+
+        # Interactive = the REPL (prompts allowed). Headless = one-shot CLI
+        # invocation: any code path that would block on stdin must instead
+        # raise HeadlessPromptError naming the flag/env that supplies the value.
+        self._interactive = interactive
+        # Whether stdin is a real terminal, captured before any headless stdin
+        # guard swaps it. In headless (-e) mode a missing *secret* is still
+        # prompted for when a human is at the keyboard, but never when piped to
+        # a script/agent (so automation can't hang).
+        try:
+            self._stdin_is_tty = sys.stdin.isatty()
+        except Exception:
+            self._stdin_is_tty = False
 
         # Connection options (mutable from the `options` command). Only the
         # connection settings are surfaced — tool-path / screenshot / pacing
@@ -337,6 +352,69 @@ class InteractiveShell:
 
         # Active crawl job (network enumeration)
         self._enum_job = None
+
+        # When set to a list (by the headless runner in --json mode), command
+        # handlers append structured result dicts here instead of only printing.
+        self._capture: list | None = None
+
+    # ------------------------------------------------------------------
+    # Non-interactive (headless) prompt guards
+    # ------------------------------------------------------------------
+
+    def _ask_secret(self, label: str, *, env: str, stdin_ok: bool = True) -> str:
+        """Resolve a secret without ever putting it on argv.
+
+        Order: ``$env`` → (headless + *stdin_ok* + piped stdin) one line from
+        stdin → (interactive) ``getpass`` → raise ``HeadlessPromptError``.
+        Reading the env var first means the REPL only prompts when it is unset.
+        """
+        val = os.environ.get(env)
+        if val:
+            return val
+        # Headless + piped (no tty): never block — name the env var and exit 3.
+        # Interactive, or headless at a real terminal: prompt (hidden). getpass
+        # reads /dev/tty, so the headless stdin guard does not interfere.
+        if (not getattr(self, "_interactive", True)
+                and not getattr(self, "_stdin_is_tty", False)):
+            raise HeadlessPromptError(env=env, message=f"{label}: set ${env}")
+        import getpass
+        return getpass.getpass(f"{label}: ")
+
+    @contextlib.contextmanager
+    def _guard_stdin(self):
+        """Backstop for the anti-hang guarantee.
+
+        In headless mode, swap ``sys.stdin`` for a sentinel whose reads raise
+        ``HeadlessPromptError`` so that any *unmigrated* bare ``input()`` call
+        fails fast instead of blocking a script or agent forever. No-op in
+        interactive mode.
+        """
+        if getattr(self, "_interactive", True):
+            yield
+            return
+
+        class _BlockingStdin:
+            def readline(self, *a, **k):
+                raise HeadlessPromptError(
+                    message="Interactive input requested in non-interactive mode")
+
+            read = readline
+
+            def fileno(self):
+                # select()/_timed_prompt call fileno(); raise the headless error
+                # here too so those sites surface as exit 3, not a cryptic crash.
+                raise HeadlessPromptError(
+                    message="Interactive input requested in non-interactive mode")
+
+            def isatty(self):
+                return False
+
+        saved = sys.stdin
+        sys.stdin = _BlockingStdin()
+        try:
+            yield
+        finally:
+            sys.stdin = saved
 
     # ------------------------------------------------------------------
     # Project folder & storage
@@ -659,11 +737,72 @@ class InteractiveShell:
 
     def _collect_run(self, args: list[str]) -> None:
         """Run LDAP collection from DC."""
-        nodisabled = pop_flag(args, "--nodisabled")
-        slim = pop_flag(args, "--slim")
+        nodisabled = pop_flag(args, "--nodisabled", aliases=("-N",))
+        slim = pop_flag(args, "--slim", aliases=("-S",))
         # Optional post-collection enrichment chained onto the DCOnly run.
-        auto_adcs = pop_flag(args, "--adcs")
-        auto_network = pop_flag(args, "--network")
+        auto_adcs = pop_flag(args, "--adcs", aliases=("-C",))
+        auto_network = pop_flag(args, "--network", aliases=("-n",))
+        # 'collect all' = DCOnly + ADCS + network crawl.
+        if pop_flag(args, "--all", aliases=("-A",)):
+            auto_adcs = True
+            auto_network = True
+
+        # Shape B: connection flags apply to THIS run only (ephemeral — they are
+        # not persisted; 'options key=value' is the persistent path). A flag
+        # overrides the stored option for the run.
+        for flag, key, short in (("dc", "dc", "D"), ("domain", "domain", "d"),
+                                 ("username", "username", "u"),
+                                 ("auth", "auth_method", "a"),
+                                 ("port", "port", "P"), ("ccache", "ccache", "k")):
+            val = pop_option(args, flag, aliases=(short,))
+            if not val:
+                continue
+            if key == "port":
+                if not val.isdigit():
+                    raise ValueError(f"--port must be a number, got {val!r}")
+                self._options["port"] = int(val)
+                continue
+            if key in ("dc", "domain"):
+                self._options["dc_fqdn"] = ""   # re-derive from new dc/domain
+            self._options[key] = val
+
+        # Secrets may be passed like any other flag (--password / --nthash),
+        # supplied via $LAZYHOUND_PASSWORD/$LAZYHOUND_NTHASH, or prompted for at
+        # a terminal when omitted. Ephemeral (not persisted). Setting one clears
+        # the competing credential — only one bind method applies at a time.
+        pw = pop_option(args, "password", aliases=("p",))
+        nh = pop_option(args, "nthash", aliases=("H",))
+        if pw:
+            self._options["password"], self._options["nthash"] = pw, ""
+            self._options["ccache"] = ""
+        elif nh:
+            self._options["nthash"], self._options["password"] = nh, ""
+            self._options["ccache"] = ""
+
+        # Reject an unknown auth method rather than silently falling through to a
+        # cleartext SIMPLE bind (a typo'd '--auth ntml' must not send creds in the
+        # clear). Covers both the --auth flag and a stale stored auth_method.
+        auth = str((getattr(self, "_options", None) or {}).get(
+            "auth_method", "") or "").lower()
+        if auth and auth not in ("ntlm", "kerberos", "simple"):
+            raise ValueError(
+                f"unknown auth method {auth!r} — use one of: ntlm, kerberos, simple")
+
+        # Two independent timeouts: --timeout is the connect/reachability budget
+        # (a down DC fails fast), --query-timeout is the per-operation wait once
+        # connected. Both optional, positive integers; defaults live in the
+        # collector and apply when a flag is absent.
+        def _opt_timeout(name: str, short: str) -> int | None:
+            raw = pop_option(args, name, aliases=(short,))
+            if not raw:
+                return None
+            if not raw.isdigit() or int(raw) <= 0:
+                raise ValueError(f"--{name} must be a positive number, got {raw!r}")
+            return int(raw)
+
+        connect_timeout = _opt_timeout("timeout", "t")
+        query_timeout = _opt_timeout("query-timeout", "q")
+
         if not self._ensure_credentials(operation="collect"):
             return
         conn = self._connection_dict()
@@ -672,7 +811,7 @@ class InteractiveShell:
 
         # Default to 'low' when no --stealth is given, and always show the active
         # profile (abort on an invalid name rather than running at full speed).
-        stealth = pop_option(args, "stealth", "") or "low"
+        stealth = pop_option(args, "stealth", "", aliases=("s",)) or "low"
         from lazyhound.finder.stealth import get_preset
         try:
             stealth_cfg = get_preset(stealth)
@@ -715,6 +854,11 @@ class InteractiveShell:
             with tempfile.TemporaryDirectory(
                 prefix="lazyhound_collect_", dir=self._project_tmp_dir()
             ) as tmpdir:
+                _timeouts = {}
+                if connect_timeout is not None:
+                    _timeouts["connect_timeout"] = connect_timeout
+                if query_timeout is not None:
+                    _timeouts["query_timeout"] = query_timeout
                 output_file = finder_collect(
                     dc_host=dc,
                     domain=domain,
@@ -729,6 +873,7 @@ class InteractiveShell:
                     use_start_tls=use_start_tls,
                     auto_negotiate=ldap_opts.get("auto_negotiate", False),
                     stealth=stealth_cfg,
+                    **_timeouts,
                 )
 
                 # Load collected data into memory
@@ -886,7 +1031,7 @@ class InteractiveShell:
         ts = tracker.summary()
 
         # Display classification
-        table = Table(title="Computer Targets", show_header=True, header_style="bold")
+        table = clean_table(title="Computer Targets", show_header=True, header_style="bold")
         table.add_column("Category", style="cyan", min_width=22)
         table.add_column("Count", justify="right", style="bold")
         table.add_row("Domain Controllers", str(len(summary.domain_controllers)))
@@ -898,7 +1043,7 @@ class InteractiveShell:
         # Show previous crawl state
         if ts["total_tracked"] > 0:
             console.print()
-            pt = Table(title="Previous Crawl State", show_header=True, header_style="bold")
+            pt = clean_table(title="Previous Crawl State", show_header=True, header_style="bold")
             pt.add_column("Metric", style="cyan", min_width=22)
             pt.add_column("Value", justify="right", style="bold")
             pt.add_row("Hosts tracked", str(ts["total_tracked"]))
@@ -1474,7 +1619,7 @@ class InteractiveShell:
             console.print("[dim]No stored collections found.[/dim]")
             return
 
-        table = Table(title="Stored Collections", show_header=True, header_style="bold", expand=True)
+        table = clean_table(title="Stored Collections", show_header=True, header_style="bold", expand=True)
         table.add_column("", width=3)
         table.add_column("ID", width=14)
         table.add_column("Domain", width=18)
@@ -1562,16 +1707,15 @@ class InteractiveShell:
         if meta_bits:
             head += "\n[dim]" + "  ·  ".join(meta_bits) + "[/dim]"
         console.print()
-        console.print(Panel(Text.from_markup(head),
+        console.print(clean_panel(Text.from_markup(head),
                             title="[bold]Collection Overview[/bold]",
                             border_style="cyan", expand=False))
 
         # AD + Entra object breakdowns, stacked one-per-row, each bordered.
         obj_table = ent_table = None
         if ad_objs:
-            obj_table = Table(title="Active Directory", title_style="bold green",
-                              header_style="dim", box=box.ROUNDED,
-                              border_style="green", expand=False)
+            obj_table = clean_table(title="Active Directory", title_style="bold green",
+                              header_style="dim", expand=False)
             obj_table.add_column("Type", min_width=16)
             obj_table.add_column("Count", justify="right")
             obj_table.add_column("", style="dim")
@@ -1589,9 +1733,8 @@ class InteractiveShell:
                         if str(o.get("object_class", "")).lower() == "aad_user"]
             az_enabled = sum(1 for o in az_users
                              if o.get("properties", {}).get("accountEnabled", True))
-            ent_table = Table(title="Entra / Azure", title_style="bold blue",
-                              header_style="dim", box=box.ROUNDED,
-                              border_style="blue", expand=False)
+            ent_table = clean_table(title="Entra / Azure", title_style="bold blue",
+                              header_style="dim", expand=False)
             ent_table.add_column("Type", min_width=16)
             ent_table.add_column("Count", justify="right")
             ent_table.add_column("", style="dim")
@@ -1622,9 +1765,8 @@ class InteractiveShell:
             realms = []
         if len(realms) > 1:
             console.print()
-            realm_table = Table(title=f"Realms / Domains ({len(realms)})",
+            realm_table = clean_table(title=f"Realms / Domains ({len(realms)})",
                                 title_style="bold", header_style="dim",
-                                box=box.ROUNDED, border_style="dim",
                                 expand=False)
             realm_table.add_column("Realm", min_width=24)
             realm_table.add_column("Type", width=13)
@@ -1643,9 +1785,8 @@ class InteractiveShell:
         # OS breakdown (if any)
         if computers:
             console.print()
-            os_table = Table(title="Computer Operating Systems",
+            os_table = clean_table(title="Computer Operating Systems",
                              title_style="bold", header_style="dim",
-                             box=box.ROUNDED, border_style="dim",
                              expand=False)
             os_table.add_column("Operating System", min_width=30)
             os_table.add_column("Count", justify="right", width=8)
@@ -1673,7 +1814,7 @@ class InteractiveShell:
             return None
 
         if cols:
-            table = Table(title="Stored Collections", show_header=True,
+            table = clean_table(title="Stored Collections", show_header=True,
                           header_style="bold", expand=True)
             table.add_column("#", width=3, justify="right")
             table.add_column("", width=2)
@@ -1953,9 +2094,9 @@ class InteractiveShell:
                 token = self._azure_device_code(tenant, client_id or PUBLIC_CLIENT_ID)
             elif username:
                 if not password:
-                    import getpass
                     try:
-                        password = getpass.getpass(f"Password for {username}: ")
+                        password = self._ask_secret(
+                            f"Password for {username}", env="LAZYHOUND_PASSWORD")
                     except (EOFError, KeyboardInterrupt):
                         console.print()
                         return None
@@ -1969,9 +2110,9 @@ class InteractiveShell:
                     token = self._azure_device_code(tenant, client_id or PUBLIC_CLIENT_ID)
             elif client_id:
                 if not secret:
-                    import getpass
                     try:
-                        secret = getpass.getpass("Client secret: ")
+                        secret = self._ask_secret(
+                            "Client secret", env="LAZYHOUND_CLIENT_SECRET")
                     except (EOFError, KeyboardInterrupt):
                         console.print()
                         return None
@@ -2207,7 +2348,7 @@ class InteractiveShell:
         """Show the scoring/grading model that scans will use."""
         override = pop_option(args, "profile")
         p = self._build_scoring_profile(override)
-        table = Table(title="Scan Scoring Profile", show_header=True, header_style="bold")
+        table = clean_table(title="Scan Scoring Profile", show_header=True, header_style="bold")
         table.add_column("Setting", width=18)
         table.add_column("Value")
         table.add_row("profile", str(p.name))
@@ -2359,7 +2500,7 @@ class InteractiveShell:
             if category_filter:
                 checks = [c for c in checks if c.category.value.lower() == category_filter]
 
-            table = Table(title=f"Scan Checks ({len(checks)})", show_header=True, header_style="bold", expand=True)
+            table = clean_table(title=f"Scan Checks ({len(checks)})", show_header=True, header_style="bold", expand=True)
             table.add_column("Check ID", width=18)
             table.add_column("Name", min_width=30)
             table.add_column("Category", width=18)
@@ -2384,7 +2525,7 @@ class InteractiveShell:
             if not rows:
                 console.print("[dim]No past scans. Run a scan first.[/dim]")
                 return
-            table = Table(title="Past Scans", show_header=True, header_style="bold")
+            table = clean_table(title="Past Scans", show_header=True, header_style="bold")
             table.add_column("Scan ID", width=14)
             table.add_column("Domain", width=18)
             table.add_column("Score", width=8, justify="right")
@@ -2400,7 +2541,7 @@ class InteractiveShell:
             console.print(table)
             return
 
-        table = Table(title="Past Scans", show_header=True, header_style="bold", expand=True)
+        table = clean_table(title="Past Scans", show_header=True, header_style="bold", expand=True)
         table.add_column("Scan ID", width=14)
         table.add_column("Domain", width=18)
         table.add_column("User", width=15)
@@ -2461,7 +2602,7 @@ class InteractiveShell:
             console.print("[dim]No check results in this scan.[/dim]")
             return
 
-        table = Table(title="Findings", show_header=True, header_style="bold", expand=True)
+        table = clean_table(title="Findings", show_header=True, header_style="bold", expand=True)
         table.add_column("Check ID", width=16)
         table.add_column("Category", width=18)
         table.add_column("Severity", width=10)
@@ -2583,7 +2724,7 @@ class InteractiveShell:
             console.print("[dim]No scans available to export.[/dim]")
             return None
 
-        table = Table(title="Select scan to export", show_header=True,
+        table = clean_table(title="Select scan to export", show_header=True,
                       header_style="bold", expand=True)
         table.add_column("#", width=3, justify="right")
         table.add_column("Scan ID", width=16)
@@ -3098,7 +3239,7 @@ class InteractiveShell:
             tid = str(s.get("tenant_id", "")).replace("/tenants/", "")
             lines.append(f"[dim]Tenant:[/dim] {s['tenant_name']}"
                          + (f"  [dim]{tid}[/dim]" if tid else ""))
-        console.print(Panel("\n".join(lines), title="[bold]Collection Overview[/bold]",
+        console.print(clean_panel("\n".join(lines), title="[bold]Collection Overview[/bold]",
                             border_style="cyan", expand=False))
 
         # -- Objects by class, split into AD and cloud tables. Classify by
@@ -3120,8 +3261,8 @@ class InteractiveShell:
             if not rows:
                 return None
             rows.sort(key=lambda r: -r[1])
-            t = Table(title=title, title_style=f"bold {style}", header_style="dim",
-                      box=box.ROUNDED, border_style=style, expand=False)
+            t = clean_table(title=title, title_style=f"bold {style}", header_style="dim",
+                      expand=False)
             t.add_column("Type", min_width=16)
             t.add_column("Count", justify="right")
             for label, count in rows:
@@ -3152,8 +3293,8 @@ class InteractiveShell:
                 ("Hybrid edges", s.get("hybrid_edges", 0)),
                 ("Synced users", s.get("synced_users", 0)),
             ]
-        grid = Table(title="Totals", title_style="bold", box=box.ROUNDED,
-                     border_style="dim", show_header=False, expand=False)
+        grid = clean_table(title="Totals", title_style="bold",
+                     show_header=False, expand=False)
         # two label/value pairs per row
         grid.add_column("k1", style="dim"); grid.add_column("v1", justify="right")
         grid.add_column("gap", width=4); grid.add_column("k2", style="dim")
@@ -3459,7 +3600,7 @@ class InteractiveShell:
         if not rows:
             console.print("[dim]No objects match.[/dim]")
             return
-        table = Table(title=f"Query results ({len(rows)})", show_header=True, header_style="bold")
+        table = clean_table(title=f"Query results ({len(rows)})", show_header=True, header_style="bold")
         table.add_column("Name")
         table.add_column("Type", width=10)
         table.add_column("Tags")
@@ -3515,6 +3656,8 @@ class InteractiveShell:
                           if getattr(self, "_collection_data", None) else None)
 
     _SEV_RANK = ["critical", "high", "medium", "low", "info"]
+    _SEV_COLOR = {"critical": "bold red", "high": "bold orange3",
+                  "medium": "yellow1", "low": "green", "info": "blue"}
 
     def _scope_findings(self, findings: list, domain_sid: str) -> list:
         """Filter findings to those whose SOURCE principal belongs to the realm
@@ -3546,7 +3689,7 @@ class InteractiveShell:
         for f in actionable:
             cats.setdefault(f.category, []).append(f)
 
-        table = Table(title=f"Findings by Category ({len(actionable)} actionable)",
+        table = clean_table(title=f"Findings by Category ({len(actionable)} actionable)",
                       show_header=True, header_style="bold")
         table.add_column("Category", style="cyan")  # slug: copy-paste into --category
         table.add_column("Count", justify="right")
@@ -3559,15 +3702,15 @@ class InteractiveShell:
             worst = min((x.severity.value for x in fs), key=rank)
             crit = sum(1 for x in fs if x.severity.value == "critical")
             high = sum(1 for x in fs if x.severity.value == "high")
-            table.add_row(cat.slug, str(len(fs)), worst.upper(),
-                          str(crit) if crit else "", str(high) if high else "")
+            wstyle = self._SEV_COLOR.get(worst, "")
+            worst_cell = f"[{wstyle}]{worst.upper()}[/]" if wstyle else worst.upper()
+            table.add_row(cat.slug, str(len(fs)), worst_cell,
+                          str(crit) if crit else "[dim]0[/dim]",
+                          str(high) if high else "[dim]0[/dim]")
         console.print(table)
 
-        console.print("[dim]Drill in (Tab-completes):[/dim] "
-                      "[bold]analyze paths --show[/bold] · "
-                      "[bold]analyze paths --show --category <slug[,slug2]>[/bold] · "
-                      "[bold]analyze paths --severity critical[/bold] · "
-                      "[bold]analyze paths --top 20[/bold]")
+        console.print("[dim]Drill in:[/dim] [bold]analyze paths --show[/bold]"
+                      "   [dim](options:[/dim] [bold]analyze --help[/bold][dim])[/dim]")
 
     def _analyze_paths(self, args: list[str]) -> None:
         """Summary of attack paths/findings; --show / filters expand to tables."""
@@ -3936,7 +4079,7 @@ class InteractiveShell:
             list_checks, finding_category_slug)
 
         checks = list_checks()
-        table = Table(title=f"Attack Path Analysis Checks ({len(checks)})", show_header=True, header_style="bold", expand=True)
+        table = clean_table(title=f"Attack Path Analysis Checks ({len(checks)})", show_header=True, header_style="bold", expand=True)
         table.add_column("Check (run --checks)", width=20)
         table.add_column("Finding Category\n(paths --category)", width=20)
         table.add_column("Description", min_width=44)
@@ -3973,6 +4116,12 @@ class InteractiveShell:
             return self._analysis_result
         if not self._collection_data:
             return None
+        # Headless: a self-contained 'report run' builds the analysis itself
+        # rather than prompting (which would hit the no-stdin backstop).
+        if not getattr(self, "_interactive", True):
+            from lazyhound.finder.collect.analyzer import analyze as _analyze
+            self._analysis_result = _analyze(self._collection_data)
+            return self._analysis_result
         try:
             ans = input("  No analysis yet — run 'analyze run' now to build the "
                         "report? [Y/n]: ").strip().lower()
@@ -4230,6 +4379,10 @@ class InteractiveShell:
                                   "radar", "target", "leaderboard") else "")
             console.print(f"[green]Report written: {out}[/green] "
                           f"[dim]({rtype}, {fmt}{extra})[/dim]")
+            if getattr(self, "_capture", None) is not None:
+                self._capture.append({
+                    "report_path": str(out), "format": fmt, "type": rtype,
+                })
         except Exception as e:
             console.print(f"[red]Failed to write report: {e}[/red]")
 
@@ -4313,7 +4466,7 @@ class InteractiveShell:
         defaults = self._options_defaults()
 
         if full:
-            table = Table(title="All Options", show_header=True, header_style="bold")
+            table = clean_table(title="All Options", show_header=True, header_style="bold")
             table.add_column("Key", width=16)
             table.add_column("Value", min_width=18)
             table.add_column("", style="dim", width=8)
@@ -4337,7 +4490,7 @@ class InteractiveShell:
             console.print("[dim]No options set — all at defaults.  "
                           "'options <key>=<value>' to set · 'options all' to view every setting.[/dim]")
             return
-        table = Table(title="Options (set)", show_header=True, header_style="bold")
+        table = clean_table(title="Options (set)", show_header=True, header_style="bold")
         table.add_column("Key", width=16)
         table.add_column("Value", min_width=18)
         for k, v in rows:
@@ -4438,8 +4591,8 @@ class InteractiveShell:
         # Auto-persist options after any change
         self.history.save_options(self._options)
 
-    def _ask(self, prompt: str, default: str = "") -> str:
-        """Readline-friendly prompt.
+    def _ask(self, prompt: str, default: str = "", *, flag: str | None = None) -> str:
+        """Readline-friendly prompt, with a headless guard.
 
         rich's ``Prompt.ask`` pre-prints the prompt and then calls a bare
         ``input()``; with GNU readline active (as it is in the shell) the first
@@ -4447,7 +4600,13 @@ class InteractiveShell:
         pre-printed prompt. Passing the prompt straight to ``input()`` lets
         readline own it, so it survives editing. Returns *default* on empty
         input; EOFError/KeyboardInterrupt propagate to the caller.
+
+        Headless: never blocks — raises ``HeadlessPromptError`` naming *flag*
+        (when the caller supplied one) so a script/agent gets an actionable
+        "pass --X" instead of a hang.
         """
+        if not getattr(self, "_interactive", True):
+            raise HeadlessPromptError(flag=flag)
         suffix = f" [{default}]" if default else ""
         return input(f"{prompt}{suffix}: ").strip() or default
 
@@ -4468,8 +4627,61 @@ class InteractiveShell:
             or (conn.get("username") and (conn.get("password") or conn.get("nthash")))
         )
 
+        # Headless: no operator to prompt. Pull a missing secret from the
+        # environment (never argv) before deciding creds are unavailable. A
+        # secret already in options wins — env is a fallback, not an override.
+        if not has_creds and not getattr(self, "_interactive", True):
+            env_pw = os.environ.get("LAZYHOUND_PASSWORD")
+            env_hash = os.environ.get("LAZYHOUND_NTHASH")
+            if env_pw:
+                self._options["password"] = env_pw
+                self._options["nthash"] = ""
+            elif env_hash:
+                self._options["nthash"] = env_hash
+                self._options["password"] = ""
+            if env_pw or env_hash:
+                conn = self._connection_dict()
+                has_creds = bool(
+                    conn.get("ccache")
+                    or (conn.get("username")
+                        and (conn.get("password") or conn.get("nthash")))
+                )
+
+            # Still no secret, but a human is at the keyboard: prompt for it
+            # (hidden). getpass reads /dev/tty directly, so the headless stdin
+            # guard does not interfere. A piped/non-tty caller skips this and
+            # falls through to the exit-3 below, so automation never hangs. Only
+            # the secret is prompted — DC/domain/username belong on the CLI.
+            if (not has_creds and getattr(self, "_stdin_is_tty", False)
+                    and has_dc and has_domain and conn.get("username")):
+                import getpass
+                try:
+                    pw = getpass.getpass(
+                        f"Password for {conn.get('username')}@"
+                        f"{conn.get('domain')} (leave blank to cancel): ")
+                except (EOFError, KeyboardInterrupt):
+                    pw = ""
+                if pw:
+                    self._options["password"], self._options["nthash"] = pw, ""
+                    has_creds = True
+
         if has_dc and has_domain and has_creds:
             return True
+
+        # Headless: surface what's missing as a clean exit-3 prompt_required,
+        # rather than falling through to the interactive credential menu.
+        if not getattr(self, "_interactive", True):
+            missing = []
+            if not has_dc:
+                missing.append("set DC (--dc or options dc=…)")
+            if not has_domain:
+                missing.append("set domain (--domain or options domain=…)")
+            if not has_creds:
+                missing.append("set $LAZYHOUND_PASSWORD (or $LAZYHOUND_NTHASH, "
+                               "or options password=…)")
+            raise HeadlessPromptError(
+                env="LAZYHOUND_PASSWORD",
+                message="credentials required: " + "; ".join(missing))
 
         console.print("\n[bold yellow]Credentials required for this check.[/bold yellow]\n")
 
@@ -4633,6 +4845,23 @@ class InteractiveShell:
 
         Returns the LDAP opts dict to proceed, or None if cancelled.
         """
+        # Headless: there is no operator to review settings or press Enter.
+        # Proceed with the current options, equivalent to the interactive Enter
+        # branch (accept settings, auto-negotiate the transport).
+        if not getattr(self, "_interactive", True):
+            self._show_connection_settings()
+            try:
+                port = int(self._options.get("port", 389) or 389)
+            except (ValueError, TypeError):
+                port = 389
+            return {
+                "port": port,
+                "use_ssl": False,
+                "use_start_tls": False,
+                "auth_method": str(self._options.get("auth_method", "simple")).lower(),
+                "auto_negotiate": True,
+            }
+
         while True:
             self._show_connection_settings()
 
@@ -4738,8 +4967,8 @@ class InteractiveShell:
                 if detected:
                     domain = detected
                     console.print(f"  [green]Detected: {domain}[/green]")
-                    # Loop back so user can accept, re-detect, or override
-                    continue
+                    # Auto-accept the discovered domain — no confirm re-prompt.
+                    return domain
                 else:
                     console.print("  [red]Auto-detection failed. Enter the domain manually.[/red]")
                     continue
@@ -4780,6 +5009,10 @@ class InteractiveShell:
         or type a new path.  Returns the chosen path, or None if cancelled.
         """
         resolved = str(Path(default_path).resolve())
+        # Headless: accept the (already-resolved, possibly -o supplied) default
+        # without prompting.
+        if not getattr(self, "_interactive", True):
+            return resolved
         try:
             answer = input(
                 f"\n  Export to: {resolved}\n"
@@ -4919,12 +5152,13 @@ class InteractiveShell:
                 except socket.gaierror:
                     continue
 
-        # 3. Prompt operator
+        # 3. Prompt operator (interactive only — headless never blocks on stdin)
         if fqdn:
             console.print(f"  [dim]DC FQDN resolved: {fqdn}[/dim]")
-            answer = _timed_prompt(f"DC FQDN [{fqdn}]", default=fqdn)
-            fqdn = answer or fqdn
-        else:
+            if getattr(self, "_interactive", True):
+                answer = _timed_prompt(f"DC FQDN [{fqdn}]", default=fqdn)
+                fqdn = answer or fqdn
+        elif getattr(self, "_interactive", True):
             console.print(f"  [yellow]Could not resolve FQDN for DC {dc_ip}[/yellow]")
             try:
                 fqdn = input(f"  Enter DC FQDN (e.g. DC01.{domain}): ").strip()
@@ -4932,35 +5166,40 @@ class InteractiveShell:
                 fqdn = f"DC01.{domain}"
             if not fqdn:
                 fqdn = f"DC01.{domain}"
+        # Headless with nothing auto-resolved: leave fqdn empty. Only a Kerberos
+        # (ccache) bind needs the FQDN for its SPN, and _connection_dict already
+        # warns in that case; NTLM/simple binds connect to the DC host directly.
 
         # 4. Check if the FQDN resolves — if not, offer to add hosts entry
-        try:
-            socket.gethostbyname(fqdn)
-        except socket.gaierror:
-            console.print(f"  [yellow]{fqdn} does not resolve in DNS.[/yellow]")
-            add_hosts = _timed_prompt(
-                f"Add '{dc_ip} {fqdn}' to /etc/hosts? [y]es / [n]o",
-                default="y",
-            ).lower()
-            if add_hosts in ("y", "yes", ""):
-                try:
-                    # Check if entry already exists
-                    with open("/etc/hosts", "r") as f:
-                        hosts_content = f.read()
-                    if fqdn not in hosts_content:
-                        entry = f"{dc_ip} {fqdn}\n"
-                        console.print(f"  [dim]Adding: {dc_ip} {fqdn}[/dim]")
-                        subprocess.run(
-                            ["sudo", "tee", "-a", "/etc/hosts"],
-                            input=entry.encode(),
-                            stdout=subprocess.DEVNULL,
-                            check=True,
-                        )
-                        console.print(f"  [green]Added {fqdn} → {dc_ip} to /etc/hosts[/green]")
-                    else:
-                        console.print(f"  [dim]{fqdn} already in /etc/hosts[/dim]")
-                except Exception as e:
-                    console.print(f"  [red]Failed to update /etc/hosts: {e}[/red]")
+        # (interactive only — the /etc/hosts prompt must not block a script).
+        if getattr(self, "_interactive", True) and fqdn:
+            try:
+                socket.gethostbyname(fqdn)
+            except socket.gaierror:
+                console.print(f"  [yellow]{fqdn} does not resolve in DNS.[/yellow]")
+                add_hosts = _timed_prompt(
+                    f"Add '{dc_ip} {fqdn}' to /etc/hosts? [y]es / [n]o",
+                    default="y",
+                ).lower()
+                if add_hosts in ("y", "yes", ""):
+                    try:
+                        # Check if entry already exists
+                        with open("/etc/hosts", "r") as f:
+                            hosts_content = f.read()
+                        if fqdn not in hosts_content:
+                            entry = f"{dc_ip} {fqdn}\n"
+                            console.print(f"  [dim]Adding: {dc_ip} {fqdn}[/dim]")
+                            subprocess.run(
+                                ["sudo", "tee", "-a", "/etc/hosts"],
+                                input=entry.encode(),
+                                stdout=subprocess.DEVNULL,
+                                check=True,
+                            )
+                            console.print(f"  [green]Added {fqdn} → {dc_ip} to /etc/hosts[/green]")
+                        else:
+                            console.print(f"  [dim]{fqdn} already in /etc/hosts[/dim]")
+                    except Exception as e:
+                        console.print(f"  [red]Failed to update /etc/hosts: {e}[/red]")
 
         # Cache it
         self._options["dc_fqdn"] = fqdn
@@ -4981,8 +5220,7 @@ class InteractiveShell:
         # an over-long hint wraps *within* its column instead of shoving the
         # description column out of line. Cells are Text() so bracketed hints
         # (e.g. "[key=value ...]") render literally, not as Rich markup.
-        table = Table(box=None, show_header=False, pad_edge=False,
-                      padding=(0, 2), expand=False)
+        table = clean_table(show_header=False, expand=False)
         table.add_column("cmd", style="bold", no_wrap=True)
         if show_args:
             table.add_column("args", overflow="fold", max_width=40)
@@ -5041,7 +5279,7 @@ class InteractiveShell:
             body.append(Text(""))
         body.append(table)
 
-        console.print(Panel(
+        console.print(clean_panel(
             Group(*body),
             title=f"[bold cyan]{title}[/bold cyan]",
             border_style="cyan",

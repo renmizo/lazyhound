@@ -8,14 +8,47 @@ import shutil
 import sys
 import time
 
-from rich.console import Console
-from rich.panel import Panel
+from rich.console import Console, Group
 from rich.table import Table
 from rich.text import Text
 
 from lazyhound import __version__
 
 console = Console()
+
+
+def clean_table(**kwargs) -> Table:
+    """A Rich Table with no box and no vertical borders, hugging the left edge
+    so console output copy-pastes with no leading spaces. Columns are separated
+    by two spaces. Any caller kwargs pass through, but box/pad_edge/padding are
+    forced to guarantee the zero-leading-space look; ``header_style`` defaults
+    to bold and ``border_style`` is dropped (a no-op without a box)."""
+    kwargs["box"] = None
+    kwargs["pad_edge"] = False
+    kwargs["padding"] = (0, 2, 0, 0)  # top, right, bottom, left -> 0 left pad
+    kwargs["header_style"] = "grey62"  # uniform gray column headers everywhere
+    # Left-justify title/caption too, so even those lines have no leading space.
+    kwargs.setdefault("title_justify", "left")
+    kwargs.setdefault("caption_justify", "left")
+    kwargs.pop("border_style", None)
+    return Table(**kwargs)
+
+
+def clean_panel(renderable, *, title=None, border_style=None, **_ignore) -> Group:
+    """A borderless 'flattened panel': an optional bold, left-justified heading
+    (tinted with the old border colour) above the content, with no box — so it
+    copy-pastes without border characters. Drop-in for ``Panel(...)`` inside
+    ``console.print(...)``. Extra Panel kwargs (e.g. ``expand``) are ignored."""
+    if isinstance(renderable, str):
+        renderable = Text.from_markup(renderable)
+    parts = []
+    if title is not None:
+        heading = Text.from_markup(title)
+        heading.style = f"bold {border_style}" if border_style else "bold"
+        parts.append(heading)
+    parts.append(renderable)
+    return Group(*parts)
+
 
 # LazyHound wordmark (figlet).
 _ART = r"""    __                      __  __                      __
@@ -127,7 +160,7 @@ def show_version() -> None:
 
 
 def show_command_help(title: str, help_text: str) -> None:
-    console.print(Panel(
+    console.print(clean_panel(
         Text(help_text),
         title=f"[bold]{title}[/bold]",
         border_style="cyan",
@@ -205,7 +238,7 @@ def show_detailed_help(cmd_name: str, commands: list[tuple[str, str, str]],
     ns = f"{submenu}:{cmd_name}"
     key = ns if (submenu and ns in _COMMAND_HELP) else cmd_name
     if key in _COMMAND_HELP:
-        console.print(Panel(
+        console.print(clean_panel(
             Text.from_markup(_COMMAND_HELP[key]),
             title=f"[bold cyan]Help: {cmd_name}[/bold cyan]",
             border_style="cyan",
@@ -221,18 +254,22 @@ def show_detailed_help(cmd_name: str, commands: list[tuple[str, str, str]],
     console.print(f"[red]Unknown command: {cmd_name}[/red]")
 
 
-def pop_flag(tokens: list[str], flag: str) -> bool:
-    """Remove a boolean flag from tokens and return True if found."""
+def pop_flag(tokens: list[str], flag: str, *, aliases: tuple[str, ...] = ()) -> bool:
+    """Remove a boolean flag (or any of its literal *aliases*, e.g. ``-A``) from
+    tokens and return True if found."""
+    names = {flag, *aliases}
     for i, t in enumerate(tokens):
-        if t == flag:
+        if t in names:
             tokens.pop(i)
             return True
     return False
 
 
-def pop_option(tokens: list[str], name: str, default: str = "") -> str:
-    """Remove --name VALUE or -name VALUE from tokens and return VALUE."""
-    flags = {f"--{name}", f"-{name}"}
+def pop_option(tokens: list[str], name: str, default: str = "", *,
+               aliases: tuple[str, ...] = ()) -> str:
+    """Remove ``--name VALUE`` (or ``-name VALUE``, or a short ``-x VALUE`` for
+    each single-letter string in *aliases*) from tokens and return VALUE."""
+    flags = {f"--{name}", f"-{name}"} | {f"-{a}" for a in aliases}
     for i, t in enumerate(tokens):
         if t in flags and i + 1 < len(tokens):
             tokens.pop(i)

@@ -7,9 +7,9 @@ import sys
 from typing import Callable
 
 from rich.console import Console
-from rich.panel import Panel
-from rich.table import Table
 from rich.tree import Tree
+
+from lazyhound.formatting import clean_panel, clean_table
 
 from .analyzer import _acl_edge_labels
 from .query import CollectionIndex, _resolve_name, _domain_sid_of
@@ -393,7 +393,7 @@ def print_info_result(info: dict, as_json: bool = False) -> None:
         lines.append("")
         lines.append(f"[dim]DACL entries: {info.get('dacl_entry_count', 0)}[/]")
 
-    console.print(Panel("\n".join(lines), title=title, border_style="cyan"))
+    console.print(clean_panel("\n".join(lines), title=title, border_style="cyan"))
 
 
 # ---------------------------------------------------------------------------
@@ -451,7 +451,7 @@ def print_object_list(
         return d.netbios if d else ""
 
     def _render(page: list[dict], start: int) -> None:
-        table = Table(title=f"{title} ({total})", show_lines=False, pad_edge=False)
+        table = clean_table(title=f"{title} ({total})", show_lines=False, pad_edge=False)
         table.add_column("Name", style="bold", min_width=20)
         table.add_column("Class", min_width=10)
         if domain_col:
@@ -503,7 +503,7 @@ def print_who_can(results: list[dict], right: str, target: str, as_json: bool = 
     total = len(results)
 
     def _render(page: list[dict], start: int) -> None:
-        table = Table(
+        table = clean_table(
             title=f"Who has {right} on {target} ({total})",
             show_lines=False, pad_edge=False,
         )
@@ -541,7 +541,7 @@ def print_acl(aces: list[dict], target: str, as_json: bool = False,
     label = "Entra control over" if is_entra else "DACL for"
 
     def _render(page: list[dict], start: int) -> None:
-        table = Table(
+        table = clean_table(
             title=f"{label} {target} ({total} entries)",
             show_lines=False, pad_edge=False,
         )
@@ -588,7 +588,7 @@ def print_search_results(results: list[dict], attr: str, pattern: str, as_json: 
     total = len(results)
 
     def _render(page: list[dict], start: int) -> None:
-        table = Table(
+        table = clean_table(
             title=f"Search: {attr} matches '{pattern}' ({total})",
             show_lines=False, pad_edge=False,
         )
@@ -715,7 +715,7 @@ def print_stale_passwords(
     total = len(results)
 
     def _render(page: list, start: int) -> None:
-        table = Table(
+        table = clean_table(
             title=f"Stale Passwords (>{days} days) — {total} accounts",
             show_lines=False, pad_edge=False,
         )
@@ -764,7 +764,7 @@ def print_oldest_passwords(
         console.print(msg)
         return
 
-    table = Table(
+    table = clean_table(
         title=f"Oldest Passwords — Top {top} ({len(rows)} shown)",
         show_lines=False, pad_edge=False,
     )
@@ -848,7 +848,7 @@ def print_by_created(
         return
 
     order_label = "Newest" if newest_first else "Oldest"
-    table = Table(
+    table = clean_table(
         title=f"{order_label} {object_class}s — Top {top} ({len(rows)} shown)",
         show_lines=False, pad_edge=False,
     )
@@ -897,7 +897,7 @@ def print_spns(results: list[tuple[dict, list[str]]], as_json: bool = False,
     total = len(results)
 
     def _render(page: list, start: int) -> None:
-        table = Table(
+        table = clean_table(
             title=f"Service Principal Names ({total} objects)",
             show_lines=False, pad_edge=False,
         )
@@ -929,7 +929,7 @@ def print_cas(results: list[dict], as_json: bool = False) -> None:
         console.print("[dim]No Certificate Authorities found[/]")
         return
 
-    table = Table(
+    table = clean_table(
         title=f"Certificate Authorities ({len(results)})",
         show_lines=False, pad_edge=False,
     )
@@ -969,7 +969,7 @@ def print_templates(results: list[dict], as_json: bool = False) -> None:
 
     vuln_count = sum(1 for t in results if t["vulnerable"])
     safe_count = len(results) - vuln_count
-    table = Table(
+    table = clean_table(
         title=f"Certificate Templates ({len(results)}: [red]{vuln_count} vulnerable[/], [green]{safe_count} OK[/])",
         show_lines=False, pad_edge=False,
     )
@@ -1033,7 +1033,7 @@ def print_trusts(trusts: list[dict], idx: CollectionIndex, as_json: bool = False
 
     from .query import _trust_direction_str, _trust_type_str
 
-    table = Table(
+    table = clean_table(
         title=f"Domain Trusts ({len(trusts)})",
         show_lines=False, pad_edge=False,
     )
@@ -1081,7 +1081,7 @@ def print_stats(stats: dict, as_json: bool = False) -> None:
     if stats.get("local_group_members"):
         lines.append(f"[bold]Local Group Members:[/] {stats['local_group_members']}")
 
-    console.print(Panel("\n".join(lines), title="Collection Statistics", border_style="green"))
+    console.print(clean_panel("\n".join(lines), title="Collection Statistics", border_style="green"))
 
 
 # ---------------------------------------------------------------------------
@@ -1106,7 +1106,7 @@ def print_delegation_map(results: list[dict], as_json: bool = False,
     }
 
     def _render(page: list[dict], start: int) -> None:
-        table = Table(
+        table = clean_table(
             title=f"Delegation Map ({total} entries)",
             show_lines=False, pad_edge=False,
         )
@@ -1215,7 +1215,7 @@ def print_attack_surface(surface: dict, as_json: bool = False) -> None:
         for s in spns[:10]:
             lines.append(f"  {s}")
 
-    console.print(Panel("\n".join(lines), title=f"Attack Surface: {name}", border_style="red"))
+    console.print(clean_panel("\n".join(lines), title=f"Attack Surface: {name}", border_style="red"))
 
 
 # ---------------------------------------------------------------------------
@@ -1235,7 +1235,7 @@ def print_kerberoastable(results: list[dict], as_json: bool = False,
     total = len(results)
 
     def _render(page: list[dict], start: int) -> None:
-        table = Table(
+        table = clean_table(
             title=f"Kerberoastable Accounts ({total})",
             show_lines=False, pad_edge=False,
         )
@@ -1555,7 +1555,7 @@ def print_sessions(
     has_metadata = any(s.get("collected_at") or s.get("source_method") for s in results)
 
     def _render(page: list[dict], start: int) -> None:
-        t = Table(title=f"Sessions ({total})", show_lines=False, pad_edge=False)
+        t = clean_table(title=f"Sessions ({total})", show_lines=False, pad_edge=False)
         t.add_column("User", style="cyan", min_width=20)
         t.add_column("Source Host", min_width=16)
         t.add_column("Target Host", min_width=16)
@@ -1602,7 +1602,7 @@ def print_local_admins(
     total = len(results)
 
     def _render(page: list[dict], start: int) -> None:
-        t = Table(title=f"Local Group Memberships ({total})",
+        t = clean_table(title=f"Local Group Memberships ({total})",
                   show_lines=False, pad_edge=False)
         t.add_column("Member", style="cyan", min_width=20)
         t.add_column("Group", min_width=18)

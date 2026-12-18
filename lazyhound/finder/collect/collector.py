@@ -400,7 +400,8 @@ def collect(
     ccache: str = "",
     page_size: int = 1000,
     validate_cert: bool = True,
-    timeout: int = 30,
+    connect_timeout: int = 10,
+    query_timeout: int = 30,
     use_start_tls: bool = True,
     auto_negotiate: bool = False,
     stealth: StealthConfig | None = None,
@@ -424,7 +425,11 @@ def collect(
             paged search (not recommended for large domains).
         validate_cert: Validate the TLS certificate of the DC (default True).
             Set to False for self-signed or internal CA certificates.
-        timeout: Connection timeout in seconds (default 30).
+        connect_timeout: TCP connect / reachability timeout in seconds
+            (default 10). An unreachable DC fails in about this long per
+            protocol tried.
+        query_timeout: Per-operation response wait in seconds during the
+            collection itself (default 30). Applies once the bind succeeds.
         use_start_tls: Use STARTTLS on port 389 (default True).  This
             upgrades the plaintext connection to TLS before binding,
             satisfying DC LDAP signing requirements without needing
@@ -503,7 +508,7 @@ def collect(
 
         server = ldap3.Server(
             dc_host, port=_port, use_ssl=_use_ssl, get_info=ldap3.ALL,
-            tls=tls_config, connect_timeout=timeout,
+            tls=tls_config, connect_timeout=connect_timeout,
         )
         ab = ldap3.AUTO_BIND_TLS_BEFORE_BIND if do_starttls else True
 
@@ -518,30 +523,34 @@ def collect(
                     authentication=auth_type,
                     sasl_mechanism=sasl_mech,
                     auto_bind=ab,
-                    receive_timeout=timeout,
+                    receive_timeout=query_timeout,
                 )
                 return result
             except (ldap3.core.exceptions.LDAPException, OSError) as exc:
                 is_conn_reset = isinstance(exc, ConnectionResetError) or (
                     isinstance(exc, OSError) and getattr(exc, "errno", None) == 104
                 )
-                if attempt == max_retries:
-                    if is_conn_reset:
-                        hint = (
-                            "The DC enforces LDAP channel binding (CBT) for LDAPS. "
-                            "Try --no-ssl (port 389 with STARTTLS)."
-                        ) if _use_ssl else (
-                            "The DC requires LDAP signing which ldap3 cannot negotiate. "
-                            "Ensure STARTTLS is enabled (default), or try --auth simple."
-                        )
-                        raise ConnectionResetError(
-                            f"Connection reset by {dc_host}:{_port}. {hint}"
-                        ) from exc
+                # A socket that won't OPEN (host down/filtered, connection
+                # refused, connect timeout) will not open on retry. Retrying it
+                # 3x with backoff — then once per auto-negotiate protocol — turns
+                # a 30s timeout into minutes of apparent hang. Fail fast; only a
+                # mid-bind reset (LDAP signing / channel binding negotiation) is
+                # transient enough to be worth retrying.
+                if not is_conn_reset:
                     raise
-                wait = 2 ** attempt
-                # Suppress per-retry noise — only the final error matters
-                pass  # retry silently
-                time.sleep(wait)
+                if attempt == max_retries:
+                    hint = (
+                        "The DC enforces LDAP channel binding (CBT) for LDAPS. "
+                        "Try --no-ssl (port 389 with STARTTLS)."
+                    ) if _use_ssl else (
+                        "The DC requires LDAP signing which ldap3 cannot negotiate. "
+                        "Ensure STARTTLS is enabled (default), or try --auth simple."
+                    )
+                    raise ConnectionResetError(
+                        f"Connection reset by {dc_host}:{_port}. {hint}"
+                    ) from exc
+                # Suppress per-retry noise — only the final error matters.
+                time.sleep(2 ** attempt)
         raise RuntimeError("Failed to establish LDAP connection after retries")
 
     if auto_negotiate:

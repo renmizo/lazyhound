@@ -300,6 +300,23 @@ class Finding:
     is_builtin: bool = False
     details: dict = field(default_factory=dict)
 
+    def to_dict(self) -> dict:
+        """JSON-friendly projection of the finding (enums rendered as values)."""
+        return {
+            "category": self.category.value,
+            "severity": self.severity.value,
+            "principal_sid": self.principal_sid,
+            "principal_name": self.principal_name,
+            "target_dn": self.target_dn,
+            "target_name": self.target_name,
+            "target_class": self.target_class,
+            "description": self.description,
+            "rights": list(self.rights),
+            "inherited": self.inherited,
+            "is_builtin": self.is_builtin,
+            "details": self.details,
+        }
+
 
 @dataclass
 class AnalysisResult:
@@ -1880,6 +1897,36 @@ def _check_adcs(
     if not cert_templates and not ca_objects:
         return findings  # No ADCS data collected
 
+    # Templates published (enabled) on at least one enterprise CA. A template no
+    # CA publishes is not enrollable, so it yields no attack-path edge. When no
+    # CA carries a published list (e.g. a BloodHound import), the set is empty and
+    # we fall back to not gating — never hide a real path on data we don't have.
+    published_templates = {
+        str(name).lower()
+        for ca in ca_objects
+        for name in (ca.get("properties", {}).get("certificateTemplates") or [])
+    }
+
+    def _template_cn(obj) -> str:
+        # A CA's certificateTemplates stores the template cn. The serialized
+        # object's top-level `name` is the displayName (sAMAccountName → displayName
+        # → name → dn in _serialize_entry), which usually differs from the cn, so
+        # resolve the cn from properties['name'] (the raw `name`/RDN attribute),
+        # falling back to the DN's leading RDN.
+        props = obj.get("properties", {})
+        cn = props.get("name")
+        if cn:
+            return str(cn)
+        dn = obj.get("dn", "") or ""
+        if dn[:3].upper() == "CN=":
+            return dn.split(",", 1)[0][3:]
+        return str(obj.get("name", ""))
+
+    def _is_published(obj) -> bool:
+        # Unpublished templates can't be enrolled. Empty set ⇒ can't confirm ⇒
+        # treat as published (fallback).
+        return (not published_templates) or _template_cn(obj).lower() in published_templates
+
     for tmpl in cert_templates:
         props = tmpl.get("properties", {})
         tmpl_name = tmpl.get("name", tmpl.get("dn", ""))
@@ -1922,7 +1969,7 @@ def _check_adcs(
 
         # ESC1: Enrollee supplies SAN + client auth EKU + no manager approval + no RA sig
         if supplies_san and (client_auth_eku or smart_card_eku or any_purpose_eku or no_eku):
-            if not manager_approval and ra_sig == 0:
+            if _is_published(tmpl) and not manager_approval and ra_sig == 0:
                 # Check who can enroll
                 for ace in tmpl.get("dacl", []):
                     trustee_sid = ace.get("trustee_sid", "")
@@ -1958,7 +2005,7 @@ def _check_adcs(
             if f.details.get("esc_type") == "ESC1" and f.details.get("template") == tmpl_name
         }
         if any_purpose_eku or no_eku:
-            if not manager_approval and ra_sig == 0:
+            if _is_published(tmpl) and not manager_approval and ra_sig == 0:
                 for ace in tmpl.get("dacl", []):
                     trustee_sid = ace.get("trustee_sid", "")
                     if not trustee_sid:
@@ -2031,7 +2078,7 @@ def _check_adcs(
             pass
         manager_approval = bool(enrollment_flag & 0x00000002)
 
-        if CERT_REQUEST_AGENT_OID in ekus and not manager_approval and ra_sig == 0:
+        if CERT_REQUEST_AGENT_OID in ekus and _is_published(tmpl) and not manager_approval and ra_sig == 0:
             for ace in tmpl.get("dacl", []):
                 trustee_sid = ace.get("trustee_sid", "")
                 if not trustee_sid:

@@ -8,9 +8,9 @@ from collections import Counter
 
 from rich.console import Console
 from rich.table import Table
-from rich.panel import Panel
 from rich.text import Text
 
+from lazyhound.formatting import clean_panel
 from .collect.analyzer import AnalysisResult, Category, Finding, Severity
 
 console = Console()
@@ -18,11 +18,35 @@ console = Console()
 _SEVERITY_STYLES = {
     Severity.CRITICAL: "bold red",
     Severity.HIGH: "bold orange3",
-    Severity.MEDIUM: "yellow",
+    Severity.MEDIUM: "yellow1",
     Severity.INFO: "blue",
 }
 
 _SEVERITY_ORDER = [Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.INFO]
+
+
+_SECTION_DIVIDER = "-" * 50
+
+
+def _category_header_markup(title: str, count: int, worst: str | None,
+                            sev_style: str, divider: bool = False) -> str:
+    """A plain, left-justified bold section heading (Option A) — no rule fill —
+    tinted by the category's worst severity. ``worst`` None (no actionable
+    findings) drops the parenthetical so only the bold title shows. When
+    ``divider`` is set, a short dim dashed line is prepended to separate it from
+    the previous section."""
+    # Category headers are bright white, except the worst-severity WORD, which
+    # keeps its severity colour (e.g. CRITICAL in red) as a cue.
+    style = "bold bright_white"
+    # \[ renders a literal '[' (Rich treats '[' as markup); ']' is literal.
+    if worst is None:
+        head = f"[{style}]\\[{title}][/]"
+    else:
+        head = (f"[{style}]\\[{title}][/]  [dim]({count} findings, worst:[/] "
+                f"[{sev_style}]{worst}[/][dim])[/]")
+    if divider:
+        return f"[dim]{_SECTION_DIVIDER}[/]\n{head}"
+    return head
 
 # Default page size for analysis findings per category
 DEFAULT_ANALYSIS_TOP = 50
@@ -143,7 +167,7 @@ def print_banner() -> None:
     banner = Text.from_markup(
         "[bold cyan]LazyHound[/] — BloodHound-style attack path analysis"
     )
-    console.print(Panel(banner, border_style="cyan"))
+    console.print(clean_panel(banner, border_style="cyan"))
 
 
 def print_analysis_results(
@@ -195,7 +219,7 @@ def print_analysis_results(
         if cnt:
             summary_lines.append(f"  [{sev_style}]{sev.value.upper():>10}: {cnt}[/]")
 
-    console.print(Panel("\n".join(summary_lines), title="Analysis Summary", border_style="green"))
+    console.print(clean_panel("\n".join(summary_lines), title="Analysis Summary", border_style="green"))
 
     if not actionable and not show_builtin:
         console.print("[green]No actionable findings.[/]")
@@ -206,6 +230,7 @@ def print_analysis_results(
 
     # Print findings grouped by category
     findings_by_cat = result.by_category()
+    console.print()  # one blank after the summary; each table supplies its own
     for cat in _CATEGORY_ORDER:
         cat_findings = findings_by_cat.get(cat, [])
         if not cat_findings:
@@ -221,11 +246,12 @@ def print_analysis_results(
         # Color-code category header by worst severity (Feature 10)
         worst_sev = min(cat_actionable, key=lambda f: _SEVERITY_ORDER.index(f.severity)
                         if f.severity in _SEVERITY_ORDER else 99).severity if cat_actionable else Severity.INFO
-        sev_badge = f"[{_SEVERITY_STYLES.get(worst_sev, '')}]{worst_sev.value.upper()}[/]" if cat_actionable else ""
+        sev_style = _SEVERITY_STYLES.get(worst_sev, "") if cat_actionable else ""
+        worst_name = worst_sev.value.upper() if cat_actionable else None
 
-        console.print()
-        console.rule(f"[bold]{cat.value}[/]  ({len(cat_actionable)} findings, worst: {sev_badge})")
-        console.print()
+        console.print(_category_header_markup(
+            cat.value, len(cat_actionable), worst_name, sev_style,
+            divider=True))
 
         if cat_actionable:
             _interactive_pager_findings(
@@ -248,9 +274,10 @@ def _get_table_kwargs(style: int) -> dict:
     elif style == 4:  # Detailed
         import rich.box
         return {"show_lines": True, "box": rich.box.HEAVY_EDGE, "pad_edge": True}
-    else:  # style 2 (Clean) — default
-        import rich.box
-        return {"show_lines": False, "pad_edge": False, "box": rich.box.SIMPLE}
+    else:  # style 2 (Clean) — default: no box, no verticals, no rules,
+        # left-hugging (zero leading spaces) for clean copy-paste.
+        return {"show_lines": False, "pad_edge": False, "box": None,
+                "padding": (0, 2, 0, 0), "title_justify": "left", "header_style": "grey62"}
 
 
 def _print_category_table(
@@ -305,7 +332,7 @@ def _print_category_table(
 
 
 def _print_acl_table(findings: list[Finding], tkw: dict | None = None) -> None:
-    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None}))
+    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None, "padding": (0, 2, 0, 0), "header_style": "grey62"}))
     table.add_column("Sev", min_width=4)
     table.add_column("Trustee", style="bold", min_width=20)
     table.add_column("SID", min_width=15)
@@ -331,7 +358,7 @@ def _print_acl_table(findings: list[Finding], tkw: dict | None = None) -> None:
 
 
 def _print_kerberos_table(findings: list[Finding], tkw: dict | None = None) -> None:
-    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None}))
+    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None, "padding": (0, 2, 0, 0), "header_style": "grey62"}))
     table.add_column("Sev", min_width=4)
     table.add_column("Account", style="bold", min_width=20)
     table.add_column("SID", min_width=15)
@@ -357,7 +384,7 @@ def _print_kerberos_table(findings: list[Finding], tkw: dict | None = None) -> N
 
 
 def _print_delegation_table(findings: list[Finding], tkw: dict | None = None) -> None:
-    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None}))
+    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None, "padding": (0, 2, 0, 0), "header_style": "grey62"}))
     table.add_column("Sev", min_width=4)
     table.add_column("Principal", style="bold", min_width=20)
     table.add_column("Class", min_width=8)
@@ -383,7 +410,7 @@ def _print_delegation_table(findings: list[Finding], tkw: dict | None = None) ->
 
 
 def _print_membership_table(findings: list[Finding], tkw: dict | None = None) -> None:
-    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None}))
+    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None, "padding": (0, 2, 0, 0), "header_style": "grey62"}))
     table.add_column("Sev", min_width=4)
     table.add_column("User", style="bold", min_width=20)
     table.add_column("Target Group", min_width=20)
@@ -404,7 +431,7 @@ def _print_membership_table(findings: list[Finding], tkw: dict | None = None) ->
 
 
 def _print_correlation_table(findings: list[Finding], tkw: dict | None = None) -> None:
-    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None}))
+    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None, "padding": (0, 2, 0, 0), "header_style": "grey62"}))
     table.add_column("Sev", min_width=4)
     table.add_column("Principal", style="bold", min_width=20)
     table.add_column("Compound Risk", min_width=60)
@@ -443,7 +470,7 @@ def _print_path_table(findings: list[Finding], tkw: dict | None = None,
     """Render shortest-path findings with edge labels. When `idx` is a
     CollectionIndex and the collection is multi-realm, show a Realm column."""
     show_realm = idx is not None and len(idx.domains()) > 1
-    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None}))
+    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None, "padding": (0, 2, 0, 0), "header_style": "grey62"}))
     table.add_column("Sev", min_width=4)
     table.add_column("Principal", style="bold", min_width=20)
     if show_realm:
@@ -493,7 +520,7 @@ def _print_blast_radius_table(findings: list[Finding], tkw: dict | None = None) 
         console.print()
 
     # HV target paths
-    _tkw = tkw or {"show_lines": False, "pad_edge": False, "box": None}
+    _tkw = tkw or {"show_lines": False, "pad_edge": False, "box": None, "padding": (0, 2, 0, 0), "header_style": "grey62"}
     if hv_paths:
         table = Table(
             title="Paths to High-Value Targets",
@@ -576,7 +603,7 @@ def _print_blast_radius_table(findings: list[Finding], tkw: dict | None = None) 
 
 def _print_dcsync_table(findings: list[Finding], tkw: dict | None = None) -> None:
     """Render DCSync findings."""
-    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None}))
+    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None, "padding": (0, 2, 0, 0), "header_style": "grey62"}))
     table.add_column("Sev", min_width=4)
     table.add_column("Principal", style="bold", min_width=20)
     table.add_column("SID", min_width=15)
@@ -599,7 +626,7 @@ def _print_dcsync_table(findings: list[Finding], tkw: dict | None = None) -> Non
 
 def _print_adcs_table(findings: list[Finding], tkw: dict | None = None) -> None:
     """Render ADCS abuse findings."""
-    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None}))
+    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None, "padding": (0, 2, 0, 0), "header_style": "grey62"}))
     table.add_column("Sev", min_width=4)
     table.add_column("ESC", min_width=5)
     table.add_column("Principal", style="bold", min_width=20)
@@ -623,7 +650,7 @@ def _print_adcs_table(findings: list[Finding], tkw: dict | None = None) -> None:
 
 def _print_trust_table(findings: list[Finding], tkw: dict | None = None) -> None:
     """Render trust abuse findings."""
-    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None}))
+    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None, "padding": (0, 2, 0, 0), "header_style": "grey62"}))
     table.add_column("Sev", min_width=4)
     table.add_column("Principal", style="bold", min_width=20)
     table.add_column("Target", min_width=20)
@@ -643,7 +670,7 @@ def _print_trust_table(findings: list[Finding], tkw: dict | None = None) -> None
 
 
 def _print_generic_table(findings: list[Finding], tkw: dict | None = None) -> None:
-    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None}))
+    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None, "padding": (0, 2, 0, 0), "header_style": "grey62"}))
     table.add_column("Sev", min_width=4)
     table.add_column("Principal", style="bold", min_width=20)
     table.add_column("Target", min_width=20)
@@ -684,7 +711,7 @@ def _print_generic_table(findings: list[Finding], tkw: dict | None = None) -> No
 
 def _print_laps_gmsa_table(findings: list[Finding], tkw: dict | None = None) -> None:
     """Render LAPS/gMSA password read findings with principal → target detail."""
-    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None}))
+    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None, "padding": (0, 2, 0, 0), "header_style": "grey62"}))
     table.add_column("Sev", min_width=4)
     table.add_column("Trustee", style="bold", min_width=20)
     table.add_column("SID", min_width=15)
@@ -709,7 +736,7 @@ def _print_laps_gmsa_table(findings: list[Finding], tkw: dict | None = None) -> 
 
 def _print_session_local_table(findings: list[Finding], tkw: dict | None = None) -> None:
     """Render session abuse / local group access findings."""
-    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None}))
+    table = Table(**(tkw or {"show_lines": False, "pad_edge": False, "box": None, "padding": (0, 2, 0, 0), "header_style": "grey62"}))
     table.add_column("Sev", min_width=4)
     table.add_column("Principal", style="bold", min_width=20)
     table.add_column("Target", min_width=20)
