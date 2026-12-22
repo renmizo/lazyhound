@@ -146,6 +146,7 @@ _OBJECT_QUERIES = {
             "msDS-SupportedEncryptionTypes",
             "msDS-AllowedToDelegateTo",
             "msDS-AllowedToActOnBehalfOfOtherIdentity",
+            "msDS-HostServiceAccount",
             "sIDHistory",
             "whenCreated",
         ],
@@ -244,6 +245,21 @@ _OBJECT_QUERIES = {
             "whenCreated",
         ],
     },
+    "rootca": {
+        "filter": "(objectClass=certificationAuthority)",
+        "base": "CN=Certification Authorities,CN=Public Key Services,CN=Services",
+        "attrs": ["distinguishedName", "name", "cn", "cACertificate", "whenCreated"],
+    },
+    "aiaca": {
+        "filter": "(objectClass=certificationAuthority)",
+        "base": "CN=AIA,CN=Public Key Services,CN=Services",
+        "attrs": ["distinguishedName", "name", "cn", "cACertificate", "whenCreated"],
+    },
+    "ntauthstore": {
+        "filter": "(&(objectClass=certificationAuthority)(cn=NTAuthCertificates))",
+        "base": "CN=Public Key Services,CN=Services",
+        "attrs": ["distinguishedName", "name", "cn", "cACertificate", "whenCreated"],
+    },
     "oidobject": {
         "filter": "(objectClass=msPKI-Enterprise-Oid)",
         "attrs": [
@@ -254,6 +270,22 @@ _OBJECT_QUERIES = {
             "displayName",
             "msDS-OIDToGroupLink",
             "msPKI-Cert-Template-OID",
+            "whenCreated",
+        ],
+    },
+    "smsa": {
+        "filter": ("(&(objectClass=msDS-ManagedServiceAccount)"
+                   "(!(objectClass=msDS-GroupManagedServiceAccount)))"),
+        "attrs": [
+            "distinguishedName",
+            "sAMAccountName",
+            "objectSid",
+            "nTSecurityDescriptor",
+            "memberOf",
+            "userAccountControl",
+            "servicePrincipalName",
+            "description",
+            "adminCount",
             "whenCreated",
         ],
     },
@@ -612,6 +644,72 @@ def _attr_error_hint(obj_class: str, exc: Exception) -> str:
 # partition for them always returns 0.
 _CONFIG_NC_TYPES = frozenset({"certtemplate", "pki", "oidobject"})
 
+# Object classes whose certificate thumbprints feed the ADCS structural edges.
+_ADCS_CERT_CLASSES = frozenset({"pki", "rootca", "aiaca", "ntauthstore"})
+
+
+def _search_base_for(obj_class: str, query: dict, config_nc: str, base_dn: str) -> str:
+    """Resolve the LDAP search base for a query.
+
+    A query with an explicit ``base`` (a sub-container DN) is anchored under the
+    Configuration NC: ``f"{base},{config_nc}"``. PKI config-NC types use the
+    config NC directly; everything else uses the domain partition.
+    """
+    base = query.get("base")
+    if base:
+        return f"{base},{config_nc}"
+    return config_nc if obj_class in _CONFIG_NC_TYPES else base_dn
+
+
+def normalize_adcs_certs(objects: list[dict]) -> None:
+    """Populate certificate-thumbprint blocks on ADCS CA objects, in place.
+
+    No-op (and no ``cryptography`` import) when the collection holds no ADCS CA
+    objects. Otherwise each ``pki``/``rootca``/``aiaca`` gains
+    ``cert_thumbprints`` + ``signed_by_thumbprints`` and each ``ntauthstore``
+    gains ``trusted_thumbprints`` (all lowercased SHA-1 hex), computed from the
+    hex-encoded DER ``cACertificate`` value(s) already collected.
+    """
+    ca_objs = [o for o in objects if o.get("object_class") in _ADCS_CERT_CLASSES]
+    if not ca_objs:
+        return
+
+    from . import adcs_certs
+
+    def _ders(obj):
+        raw = (obj.get("properties", {}) or {}).get("cACertificate")
+        if not raw:
+            return []
+        vals = raw if isinstance(raw, list) else [raw]
+        ders = []
+        for v in vals:
+            try:
+                ders.append(bytes.fromhex(v) if isinstance(v, str) else bytes(v))
+            except (ValueError, TypeError):
+                continue
+        return ders
+
+    all_identities: list[dict] = []
+    per_obj: dict[int, list[dict]] = {}
+    for obj in ca_objs:
+        idents = [i for i in (adcs_certs.cert_identity(d) for d in _ders(obj)) if i]
+        per_obj[id(obj)] = idents
+        all_identities.extend(idents)
+
+    links = adcs_certs.link_issuers(all_identities)
+    for obj in ca_objs:
+        idents = per_obj[id(obj)]
+        thumbs = [i["thumbprint"] for i in idents]
+        props = obj.setdefault("properties", {})
+        if obj["object_class"] == "ntauthstore":
+            props["trusted_thumbprints"] = thumbs
+        else:
+            props["cert_thumbprints"] = thumbs
+            signed_by: list[str] = []
+            for t in thumbs:
+                signed_by.extend(links.get(t, []))
+            props["signed_by_thumbprints"] = sorted(set(signed_by))
+
 
 def _config_naming_context(conn, base_dn: str) -> str:
     """Return the Configuration partition DN where ADCS/PKI objects live.
@@ -651,8 +749,9 @@ def _do_collect(conn, domain, dc_host, base_dn, page_size, output_dir, username,
             continue
 
         # PKI classes are published under CN=Configuration; everything else
-        # lives in the domain partition.
-        search_base = config_nc if obj_class in _CONFIG_NC_TYPES else base_dn
+        # lives in the domain partition. Queries with an explicit sub-container
+        # ``base`` (RootCA/AIACA/NTAuthStore) anchor under the config NC.
+        search_base = _search_base_for(obj_class, query, config_nc, base_dn)
 
         # Build attribute list (minimal or full)
         if stealth.minimal_attrs:
@@ -740,6 +839,9 @@ def _do_collect(conn, domain, dc_host, base_dn, page_size, output_dir, username,
 
         # Stealth: pace between different object type queries
         stealth.ldap_pace()
+
+    # Normalize ADCS certificate thumbprints (feeds the structural edges).
+    normalize_adcs_certs(all_objects)
 
     # Second pass: resolve trustee SIDs from ACEs that aren't in sid_map yet.
     # First, pre-resolve anything we can without hitting LDAP (well-known SIDs

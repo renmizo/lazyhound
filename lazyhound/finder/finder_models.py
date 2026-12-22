@@ -59,6 +59,9 @@ class CheckCategory(Enum):
     DNS = "dns"
     INFRASTRUCTURE = "infrastructure"
     TRUST = "trust"
+    ENTRA_PRIVILEGE = "entra_privilege"
+    ENTRA_APPS = "entra_apps"
+    ENTRA_HYGIENE = "entra_hygiene"
 
     @property
     def weight(self) -> float:
@@ -85,6 +88,9 @@ _CATEGORY_WEIGHTS: dict[CheckCategory, float] = {
     CheckCategory.DNS: 0.8,
     CheckCategory.INFRASTRUCTURE: 0.9,
     CheckCategory.TRUST: 1.2,
+    CheckCategory.ENTRA_PRIVILEGE: 1.4,
+    CheckCategory.ENTRA_APPS: 1.2,
+    CheckCategory.ENTRA_HYGIENE: 1.0,
 }
 
 
@@ -371,6 +377,10 @@ class DomainInfo:
     total_users: int = 0
     total_computers: int = 0
     total_groups: int = 0
+    total_entra_users: int = 0
+    total_entra_groups: int = 0
+    total_entra_sps: int = 0
+    total_entra_apps: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -385,6 +395,10 @@ class DomainInfo:
             "total_users": self.total_users,
             "total_computers": self.total_computers,
             "total_groups": self.total_groups,
+            "total_entra_users": self.total_entra_users,
+            "total_entra_groups": self.total_entra_groups,
+            "total_entra_sps": self.total_entra_sps,
+            "total_entra_apps": self.total_entra_apps,
         }
 
 
@@ -410,9 +424,13 @@ class ScanResult:
 
     @property
     def total_objects(self) -> int:
-        """Total AD objects in the domain (users + computers + groups)."""
+        """Total scanned objects — AD (users+computers+groups) plus Entra
+        principals (users+groups+service principals+apps) when collected, so
+        Entra findings have a real denominator in AD+Entra and Entra-only scans."""
         di = self.domain_info
-        return di.total_users + di.total_computers + di.total_groups
+        return (di.total_users + di.total_computers + di.total_groups
+                + di.total_entra_users + di.total_entra_groups
+                + di.total_entra_sps + di.total_entra_apps)
 
     @property
     def affected_object_names(self) -> set[str]:

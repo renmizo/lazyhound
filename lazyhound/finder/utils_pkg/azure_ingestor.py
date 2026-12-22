@@ -26,6 +26,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from lazyhound.finder.collect.collection_meta import (
+    base_method,
+    compose_collection_method,
+)
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -51,11 +56,20 @@ _KIND_ROLE_ASSIGNMENT = "AZRoleAssignment"
 
 # Azure resources
 _KIND_TENANT = "AZTenant"
+_KIND_MANAGEMENT_GROUP = "AZManagementGroup"
 _KIND_SUBSCRIPTION = "AZSubscription"
 _KIND_RESOURCE_GROUP = "AZResourceGroup"
 _KIND_VM = "AZVM"
 _KIND_KEY_VAULT = "AZKeyVault"
 _KIND_KV_ACCESS_POLICY = "AZKeyVaultAccessPolicy"
+# App-service & compute resource family
+_KIND_MANAGED_CLUSTER = "AZManagedCluster"       # AKS
+_KIND_AUTOMATION_ACCOUNT = "AZAutomationAccount"
+_KIND_WEB_APP = "AZWebApp"
+_KIND_FUNCTION_APP = "AZFunctionApp"
+_KIND_LOGIC_APP = "AZLogicApp"
+_KIND_VM_SCALE_SET = "AZVMScaleSet"
+_KIND_CONTAINER_REGISTRY = "AZContainerRegistry"
 
 # Role-based resource assignments
 _KIND_SUB_ROLE = "AZSubscriptionRoleAssignment"
@@ -76,8 +90,11 @@ _KIND_XTENANT = "AZCrossTenantPartner"
 # Kinds that produce node objects
 _NODE_KINDS = {
     _KIND_USER, _KIND_GROUP, _KIND_APP, _KIND_SERVICE_PRINCIPAL,
-    _KIND_DEVICE, _KIND_TENANT, _KIND_SUBSCRIPTION,
+    _KIND_DEVICE, _KIND_TENANT, _KIND_MANAGEMENT_GROUP, _KIND_SUBSCRIPTION,
     _KIND_RESOURCE_GROUP, _KIND_VM, _KIND_KEY_VAULT, _KIND_CA_POLICY,
+    _KIND_MANAGED_CLUSTER, _KIND_AUTOMATION_ACCOUNT, _KIND_WEB_APP,
+    _KIND_FUNCTION_APP, _KIND_LOGIC_APP, _KIND_VM_SCALE_SET,
+    _KIND_CONTAINER_REGISTRY,
     _KIND_DOMAIN, _KIND_XTENANT,
 }
 
@@ -98,10 +115,18 @@ _KIND_TO_CLASS: dict[str, str] = {
     _KIND_SERVICE_PRINCIPAL: "aad_sp",
     _KIND_DEVICE: "aad_device",
     _KIND_TENANT: "azure_tenant",
+    _KIND_MANAGEMENT_GROUP: "azure_mg",
     _KIND_SUBSCRIPTION: "azure_sub",
     _KIND_RESOURCE_GROUP: "azure_rg",
     _KIND_VM: "azure_vm",
     _KIND_KEY_VAULT: "azure_kv",
+    _KIND_MANAGED_CLUSTER: "azure_aks",
+    _KIND_AUTOMATION_ACCOUNT: "azure_automation",
+    _KIND_WEB_APP: "azure_webapp",
+    _KIND_FUNCTION_APP: "azure_funcapp",
+    _KIND_LOGIC_APP: "azure_logicapp",
+    _KIND_VM_SCALE_SET: "azure_vmss",
+    _KIND_CONTAINER_REGISTRY: "azure_acr",
     _KIND_CA_POLICY: "aad_ca_policy",
     _KIND_DOMAIN: "aad_domain",
     _KIND_XTENANT: "aad_xtenant_partner",
@@ -130,6 +155,24 @@ _ENTRA_ROLE_TEMPLATES: dict[str, str] = {
     "790c1fb9-7f7d-4f88-86a1-ef1f95c05c1b": "Enterprise Administrator (Entra Connect)",
 }
 
+# Intune Administrator role template — can push a PowerShell script /
+# proactive-remediation to an Intune-managed device and run it as SYSTEM
+# (BloodHound AZExecuteCommand).
+_INTUNE_ADMIN_TEMPLATE = "3a2c62db-5318-420d-8d74-23affee5d9d5"
+
+
+def _device_is_managed(props: dict[str, Any]) -> bool:
+    """True if a device is Intune/MDM-managed (commandable via AZExecuteCommand)."""
+    val = props.get("isManaged")
+    if isinstance(val, bool):
+        return val  # explicit flag wins, including explicit False
+    if isinstance(val, str):
+        return val.strip().lower() == "true"
+    # Secondary positive signals when isManaged is absent.
+    if props.get("managementType") or props.get("mdmAppId"):
+        return True
+    return bool(val)
+
 # High-value Entra roles (compromise = tenant takeover or near-equivalent)
 _HIGHVALUE_ENTRA_ROLES = {
     "62e90394-69f5-4237-9190-012177145e10",  # Global Administrator
@@ -138,6 +181,21 @@ _HIGHVALUE_ENTRA_ROLES = {
     "9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3",  # Application Administrator
     "158c047a-c907-4556-b7ef-446551a6b5f7",  # Cloud Application Administrator
     "7be44c8a-adaf-4e2a-84d6-ab2649e08a13",  # Privileged Authentication Administrator
+    "8ac3fc64-6eca-42ea-9e69-59f4c7b60eb2",  # Hybrid Identity Administrator
+    "d29b2b05-8046-44ba-8758-1e26182fcf32",  # Directory Synchronization Accounts
+}
+
+# App-credential roles (a subset of the high-value set): their power is "add a
+# credential to any app/SP, then act as that SP" — NOT direct tenant takeover.
+# They are routed to privileged apps/SPs via AZAddSecret (see _add_azure_edges),
+# not straight to the tenant, so the path composes only when a privileged SP
+# exists to hijack. Membership in _HIGHVALUE_ENTRA_ROLES above is left intact so
+# findings / Tier-Zero recognition of these roles are unchanged.
+_APP_CREDENTIAL_ENTRA_ROLES = {
+    "9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3",  # Application Administrator
+    "158c047a-c907-4556-b7ef-446551a6b5f7",  # Cloud Application Administrator
+    "8ac3fc64-6eca-42ea-9e69-59f4c7b60eb2",  # Hybrid Identity Administrator
+    "d29b2b05-8046-44ba-8758-1e26182fcf32",  # Directory Synchronization Accounts
 }
 
 # Canonical display name per high-value role template id.
@@ -148,7 +206,60 @@ _HIGHVALUE_ENTRA_ROLE_NAMES = {
     "9b895d92-2cd3-44c7-9d02-a6ac2d5ea5c3": "Application Administrator",
     "158c047a-c907-4556-b7ef-446551a6b5f7": "Cloud Application Administrator",
     "7be44c8a-adaf-4e2a-84d6-ab2649e08a13": "Privileged Authentication Administrator",
+    "8ac3fc64-6eca-42ea-9e69-59f4c7b60eb2": "Hybrid Identity Administrator",
+    "d29b2b05-8046-44ba-8758-1e26182fcf32": "Directory Synchronization Accounts",
 }
+
+# The Microsoft Graph service principal's well-known appId. High-risk app-role
+# GRANTS are to this resource; confirming the resource is MS Graph is a
+# belt-and-suspenders check and is NOT required for a match (appRoleId GUIDs are
+# globally unique to the MS Graph resource).
+_MSGRAPH_APP_ID = "00000003-0000-0000-c000-000000000000"
+
+# High-risk Microsoft Graph app-roles (application permissions) whose holder can
+# escalate to tenant takeover. Keyed by LOWERCASED appRoleId GUID — globally
+# unique to the MS Graph resource, so the GUID alone identifies the permission.
+# This map is the single source of truth: the analyzer and the scan check IMPORT
+# it; neither duplicates the GUIDs. GUIDs confirmed against Microsoft's published
+# Graph permission reference.
+#   "tenant"    → self-grant to Global Admin (directly or in one hop): SP→Tenant
+#   "addsecret" → add credentials to a privileged app/SP: SP→high-value SP/App
+_HIGHRISK_GRAPH_APPROLES: dict[str, dict] = {
+    "9e3f62cf-ca93-4989-b6ce-bf83c28f9fe8": {
+        "permission": "RoleManagement.ReadWrite.Directory",
+        "primitive": "AZMGGrantRole",
+        "kind": "tenant",
+    },
+    "06b708a9-e830-4db3-a914-8e69da51d44f": {
+        "permission": "AppRoleAssignment.ReadWrite.All",
+        "primitive": "AZMGGrantAppRoles",
+        "kind": "tenant",
+    },
+    "1bfefb4e-e0b5-418b-a88f-73c46d2cc8e9": {
+        "permission": "Application.ReadWrite.All",
+        "primitive": "AZMGAddSecret",
+        "kind": "addsecret",
+    },
+    "dbaae8cf-10b5-4b86-a4a1-f871c94c6695": {
+        "permission": "GroupMember.ReadWrite.All",
+        "primitive": "AZMGAddMember",
+        "kind": "addmember",
+    },
+    "62a82d76-70ea-41e2-9197-370581804d09": {
+        "permission": "Group.ReadWrite.All",
+        "primitive": "AZMGAddMember",
+        "kind": "addmember",
+    },
+}
+
+
+def classify_graph_approle(app_role_id: str) -> dict | None:
+    """Return the high-risk map entry for an appRoleId GUID (case-insensitive),
+    or None if the GUID is not a high-risk Microsoft Graph app-role."""
+    if not app_role_id:
+        return None
+    return _HIGHRISK_GRAPH_APPROLES.get(str(app_role_id).lower())
+
 
 # Accurate, role-specific consequence — what holding the role actually grants.
 # Keyed by role template id so wording is stable regardless of AzureHound's
@@ -172,6 +283,13 @@ _ENTRA_ROLE_IMPACT = {
     "194ae4cb-b126-40b2-bd5b-6091b380977d":
         "controls tenant-wide security and Conditional Access policy and can "
         "weaken or bypass MFA and access controls",
+    "8ac3fc64-6eca-42ea-9e69-59f4c7b60eb2":
+        "manages hybrid identity and can add credentials to any app/service "
+        "principal; where a privileged app exists this escalates to Global "
+        "Administrator",
+    "d29b2b05-8046-44ba-8758-1e26182fcf32":
+        "the Entra Connect directory-sync role; can add credentials to any "
+        "app/service principal, escalating via a privileged app",
 }
 
 
@@ -325,6 +443,10 @@ _AZURERM_ROLE_LABELS = {
     "18d7d88d-d35e-4fb5-a5c3-7773c20a72d9": "AZUserAccessAdministrator",
     "9980e02c-c2be-4d73-94e8-173b1dc7cf3c": "AZVMContributor",
     "00482a5a-887f-4fb3-b363-3b7fe8e74483": "AZKeyVaultAdministrator",
+    # 0.5.5.3: escalation-relevant built-in roles that resolve to labels the
+    # managed-identity check recognises as high value.
+    "f25e0fa2-a7c8-4377-a976-54943a77a395": "AZKeyVaultContributor",
+    "1c0163c0-47e6-4577-8991-ea5c82e286e4": "AZVMAdminLogin",
 }
 
 
@@ -332,6 +454,39 @@ def _azurerm_edge_label(role_definition_id: str) -> str:
     """Map an AzureRM roleDefinitionId (full ARM path) to a specific edge label."""
     guid = (role_definition_id or "").rsplit("/", 1)[-1].lower()
     return _AZURERM_ROLE_LABELS.get(guid, "AZRoleAssignment")
+
+
+# Key Vault data-plane RBAC role GUIDs -> read capability (verified against
+# Microsoft built-in-roles/security.md). Key Vault Administrator grants all
+# three; Key Vault Reader (21090545-...) is metadata-only and excluded. These
+# feed the data-plane edges only when a vault is in RBAC-auth mode.
+_KV_DATAPLANE_SECRETS = {
+    "00482a5a-887f-4fb3-b363-3b7fe8e74483",  # Key Vault Administrator
+    "4633458b-17de-408a-b874-0445c86b69e6",  # Key Vault Secrets User
+    "b86a8fe4-44ce-4948-aee5-eccb2c155cd7",  # Key Vault Secrets Officer
+}
+_KV_DATAPLANE_KEYS = {
+    "00482a5a-887f-4fb3-b363-3b7fe8e74483",  # Key Vault Administrator
+    "12338af0-0e69-4776-bea7-57ae8d297424",  # Key Vault Crypto User
+    "14b46e9e-c2b7-41b4-b07b-48a6ebf60603",  # Key Vault Crypto Officer
+}
+_KV_DATAPLANE_CERTS = {
+    "00482a5a-887f-4fb3-b363-3b7fe8e74483",  # Key Vault Administrator
+    "a4417e6f-fecd-4de8-b567-7b0420556985",  # Key Vault Certificates Officer
+    "db79e9a7-68ee-4b58-9aeb-b90e7c24fcba",  # Key Vault Certificate User
+}
+# (edge label, GUID set) pairs, applied in order.
+_KV_DATAPLANE_EDGES = [
+    ("AZGetSecrets", _KV_DATAPLANE_SECRETS),
+    ("AZGetKeys", _KV_DATAPLANE_KEYS),
+    ("AZGetCertificates", _KV_DATAPLANE_CERTS),
+]
+# access-policy permission group -> edge label (read verb is "get").
+_KV_ACCESS_POLICY_GROUPS = [
+    ("secrets", "AZGetSecrets"),
+    ("keys", "AZGetKeys"),
+    ("certificates", "AZGetCertificates"),
+]
 
 
 def _member_node_id(m):
@@ -518,7 +673,14 @@ class AzureHoundIngestor:
 
     def load(self, path: str | Path) -> None:
         """Load and parse an AzureHound output file."""
-        entries = load_azurehound_file(path)
+        self.load_entries(load_azurehound_file(path))
+
+    def load_entries(self, entries: list[dict[str, Any]]) -> None:
+        """Parse an in-memory list of AzureHound entries (no file round-trip).
+
+        Same parsing path as :meth:`load` after it reads the file, so a live
+        collection can be ingested without an intermediate JSON on disk.
+        """
         self._raw_count = len(entries)
 
         for entry in entries:
@@ -548,6 +710,9 @@ class AzureHoundIngestor:
             self.azure_edges.extend(_normalise_edges(entry))
 
         self._derive_identity_edges()
+        self._add_containment_edges()
+        self._add_keyvault_dataplane_edges()
+        self._add_execute_command_edges()
 
         print(
             f"[+] Parsed {self._raw_count} AzureHound entries: "
@@ -598,6 +763,187 @@ class AzureHoundIngestor:
                         self.azure_edges.append({
                             "edge_type": "AZManagedIdentity", "source_id": sid,
                             "target_id": mi, "properties": {}})
+
+    def _add_containment_edges(self) -> None:
+        """Emit AZContains edges for the Azure resource hierarchy.
+
+        MG->child (child MG or member subscription) comes from each management
+        group's stored ``children``; sub->RG and RG->resource are derived from
+        the ARM id grammar already present on every node. An edge is emitted
+        only when both endpoints are collected nodes — never a dangling edge —
+        and resource-id parsing is anchored to the ``/resourcegroups/`` and
+        ``/providers/`` segments so a nested sub-resource maps to its resource
+        group, never a fabricated intermediate node.
+
+        Matching is case-insensitive: the live collector lowercases every id,
+        but the import path keeps the source casing (real ARM ids are
+        camelCase, e.g. ``/resourceGroups/``), so detection and parent lookup
+        fold case while the emitted edge endpoints are the actual node ids so
+        they still resolve against the graph's nodes."""
+        # lowercased id -> actual node id, for case-insensitive resolution
+        present = {}
+        for o in self.azure_objects:
+            sid = o.get("object_sid", "")
+            if sid:
+                present[sid.lower()] = sid
+        for o in self.azure_objects:
+            cls = o.get("object_class")
+            oid = o.get("object_sid", "")
+            if not oid:
+                continue
+            if cls == "azure_mg":
+                for child in o.get("properties", {}).get("children") or []:
+                    cid = child.get("id") if isinstance(child, dict) else None
+                    actual = present.get(cid.lower()) if cid else None
+                    if actual and actual != oid:
+                        self.azure_edges.append(
+                            {"edge_type": "AZContains", "source_id": oid,
+                             "target_id": actual, "properties": {}})
+                continue
+            low = oid.lower()
+            if cls == "azure_aks":
+                # AKS cluster -> its auto-created node resource group (holds the
+                # node VMSS): cluster control -> node RG -> command on nodes.
+                # nodeResourceGroup is nested under the ARM `properties` block
+                # (so properties["properties"] after ingest); accept either shape.
+                oprops = o.get("properties", {})
+                nrg = (oprops.get("nodeResourceGroup")
+                       or oprops.get("properties", {}).get("nodeResourceGroup"))
+                if nrg:
+                    node_rg_low = (low.split("/resourcegroups/")[0]
+                                   + "/resourcegroups/" + str(nrg).lower())
+                    target = present.get(node_rg_low)
+                    if target and target != oid:
+                        self.azure_edges.append(
+                            {"edge_type": "AZNodeResourceGroup", "source_id": oid,
+                             "target_id": target, "properties": {}})
+            parent_low = ""
+            if cls == "azure_rg" and "/resourcegroups/" in low:
+                parent_low = low.split("/resourcegroups/")[0]      # subscription
+            elif cls in ("azure_vm", "azure_kv", "azure_aks", "azure_automation",
+                         "azure_webapp", "azure_funcapp", "azure_logicapp",
+                         "azure_vmss", "azure_acr") and \
+                    "/resourcegroups/" in low and "/providers/" in low:
+                parent_low = low.split("/providers/")[0]           # resource group
+            parent = present.get(parent_low) if parent_low else None
+            if parent and parent != oid:
+                self.azure_edges.append(
+                    {"edge_type": "AZContains", "source_id": parent,
+                     "target_id": oid, "properties": {}})
+
+    def _add_keyvault_dataplane_edges(self) -> None:
+        """Derive Key Vault data-plane read edges (AZGetSecrets/Keys/Certificates).
+
+        Gated per-vault on ``enableRbacAuthorization``: an access-policy-mode
+        vault's edges come from the collected access policies, an RBAC-mode
+        vault's from KV-scoped data-plane role assignments. The dangling
+        ``AZKeyVaultAccessPolicy`` edge is replaced by the specific edges, and
+        results are deduped on (type, source, target).
+        """
+        # vault id (lowercased) -> RBAC-auth mode?
+        kv_rbac: dict[str, bool] = {}
+        kv_canonical: dict[str, str] = {}  # lowercased id -> vault node's real id
+        for o in self.azure_objects:
+            if o.get("object_class") != "azure_kv":
+                continue
+            raw = o.get("object_sid") or ""
+            vid = raw.lower()
+            if not vid:
+                continue
+            props = o.get("properties", {}) or {}
+            rbac = props.get("enableRbacAuthorization")
+            if rbac is None:
+                rbac = (props.get("properties", {}) or {}).get(
+                    "enableRbacAuthorization")
+            kv_rbac[vid] = bool(rbac)
+            kv_canonical[vid] = raw
+
+        new_edges: list[dict[str, Any]] = []
+
+        def _emit(label: str, src: str, tgt: str) -> None:
+            if src and tgt:
+                new_edges.append(_edge(label, src, tgt))
+
+        for edge in self.azure_edges:
+            tgt = (edge.get("target_id") or "").lower()
+            if tgt not in kv_rbac:
+                continue
+            # Emit against the vault node's real (original-case) id so the edge
+            # connects to the node in the graph, not a lowercased phantom.
+            canon = kv_canonical[tgt]
+            src = edge.get("source_id") or ""
+            props = edge.get("properties", {}) or {}
+            if edge.get("edge_type") == "AZKeyVaultAccessPolicy":
+                # Access-policy source — only honoured for access-policy vaults.
+                if kv_rbac[tgt]:
+                    continue
+                perms = props.get("permissions", {}) or {}
+                for group, label in _KV_ACCESS_POLICY_GROUPS:
+                    verbs = [str(v).lower() for v in (perms.get(group) or [])]
+                    if "get" in verbs:
+                        _emit(label, src, canon)
+            elif props.get("roleDefinitionId"):
+                # RBAC data-plane source — only honoured for RBAC vaults.
+                if not kv_rbac[tgt]:
+                    continue
+                guid = props["roleDefinitionId"].rsplit("/", 1)[-1].lower()
+                for label, guids in _KV_DATAPLANE_EDGES:
+                    if guid in guids:
+                        _emit(label, src, canon)
+
+        # The AZKeyVaultAccessPolicy edge is kept: it is the primary fact for
+        # an access-policy-mode vault and the export layer reconstructs it. The
+        # AZGet* edges derived here are a capability view and are marked derived
+        # (not exported) so they re-derive on import.
+        seen = {(e["edge_type"], e["source_id"], e["target_id"]) for e in self.azure_edges}
+        for e in new_edges:
+            key = (e["edge_type"], e["source_id"], e["target_id"])
+            if key not in seen:
+                seen.add(key)
+                self.azure_edges.append(e)
+
+    def _add_execute_command_edges(self) -> None:
+        """Derive AZExecuteCommand: Intune Administrator role holders -> managed
+        devices.
+
+        An Intune admin can push a PowerShell script / proactive-remediation to
+        an Intune-managed device and run it as SYSTEM. Holders come from
+        ``AZHasRole`` edges carrying the Intune Administrator role template;
+        targets are ``aad_device`` nodes whose managed flag is set. Edges are
+        emitted against the device node's real-case id (no lowercasing) so an
+        import with mixed-case ids hits the node, not a phantom. Deduped.
+        """
+        holders = {
+            e.get("source_id")
+            for e in self.azure_edges
+            if e.get("edge_type") == "AZHasRole"
+            and (e.get("properties", {}) or {}).get("roleTemplateId")
+            == _INTUNE_ADMIN_TEMPLATE
+            and e.get("source_id")
+        }
+        if not holders:
+            return
+
+        managed_devices: list[str] = []
+        for o in self.azure_objects:
+            if o.get("object_class") != "aad_device":
+                continue
+            did = o.get("object_sid")
+            if did and _device_is_managed(o.get("properties", {}) or {}):
+                managed_devices.append(did)
+        if not managed_devices:
+            return
+
+        existing = {(e["edge_type"], e["source_id"], e["target_id"])
+                    for e in self.azure_edges}
+        for h in holders:
+            for d in managed_devices:
+                key = ("AZExecuteCommand", h, d)
+                if h == d or key in existing:
+                    continue
+                existing.add(key)
+                self.azure_edges.append(
+                    _edge("AZExecuteCommand", h, d, {"via": "intune"}))
 
     def _enrich_role_edges(self) -> None:
         """Resolve role definition IDs to human-readable names."""
@@ -706,10 +1052,10 @@ class AzureHoundIngestor:
         existing_sid_map.update(self.azure_sid_map)
         ad_collection["sid_map"] = existing_sid_map
 
-        # Update meta
+        # Update meta — set the azure_stats marker first, then recompose the
+        # label from markers so it stays canonical (base[+ADCS][+Network]+Azure)
+        # and survives a later ``collect clear`` recompose.
         meta = ad_collection.get("meta", {})
-        existing_method = meta.get("collection_method", "DCOnly")
-        meta["collection_method"] = f"{existing_method}+AzureHound"
         meta["azure_stats"] = {
             "raw_entries": self._raw_count,
             "azure_objects": len(self.azure_objects),
@@ -721,6 +1067,8 @@ class AzureHoundIngestor:
             "tenant_domain": self._tenant_domain,
         }
         meta["azure_ingested_at"] = datetime.now(timezone.utc).isoformat()
+        meta["base_method"] = base_method(meta)
+        meta["collection_method"] = compose_collection_method(meta)
         ad_collection["meta"] = meta
 
         return ad_collection
@@ -733,7 +1081,8 @@ class AzureHoundIngestor:
                 "domain": self._tenant_domain or self._tenant_name or self._tenant_id or "azure",
                 "dc": "AzureHound",
                 "collected_at": datetime.now(timezone.utc).isoformat(),
-                "collection_method": "AzureHound",
+                "collection_method": "Azure",
+                "base_method": "Azure",
                 "object_count": len(self.azure_objects),
                 "azure_stats": {
                     "raw_entries": self._raw_count,
@@ -755,6 +1104,46 @@ class AzureHoundIngestor:
 # ---------------------------------------------------------------------------
 # Public helpers
 # ---------------------------------------------------------------------------
+def classify_hybrid_match(
+    ingestor: "AzureHoundIngestor", ad_collection: dict[str, Any],
+) -> tuple[str, int, int]:
+    """Classify whether an Entra tenant belongs to a collected AD environment.
+
+    Returns ``(verdict, s_count, m_count)`` where:
+      - **S** = Entra ``aad_user`` objects carrying an on-prem SID and sync
+        enabled (candidates for a hybrid bridge);
+      - **M** = how many of those resolve to a ``user``/``computer`` SID in
+        *ad_collection* (bridges that would actually form).
+
+    verdict is ``"match"`` if M>0, ``"cloud_only"`` if S==0, else
+    ``"mismatch"`` (the tenant syncs from a different on-prem).
+    """
+    ad_sids = {
+        obj.get("object_sid")
+        for obj in ad_collection.get("objects", [])
+        if obj.get("object_sid") and obj.get("object_class") in ("user", "computer")
+    }
+    s_count = 0
+    m_count = 0
+    for az_obj in ingestor.azure_objects:
+        if az_obj.get("object_class") != "aad_user":
+            continue
+        props = az_obj.get("properties") or {}
+        on_prem_sid = props.get("_onPremSid", "")
+        if not on_prem_sid or not props.get("_onPremSyncEnabled"):
+            continue
+        s_count += 1
+        if on_prem_sid in ad_sids:
+            m_count += 1
+    if m_count > 0:
+        verdict = "match"
+    elif s_count == 0:
+        verdict = "cloud_only"
+    else:
+        verdict = "mismatch"
+    return verdict, s_count, m_count
+
+
 def get_synced_users(data: dict[str, Any]) -> list[dict[str, Any]]:
     """Return synced user pairs from a hybrid collection.
 

@@ -38,8 +38,12 @@ _CLASS_MAP = {
     "trusteddomain": NodeType.TRUST,
     "certtemplate": NodeType.CERT,
     "pki": NodeType.CERT,
+    "rootca": NodeType.CERT,
+    "aiaca": NodeType.CERT,
+    "ntauthstore": NodeType.CERT,
     "pkicertificatetemplate": NodeType.CERT,
     "pkienrollmentservice": NodeType.CERT,
+    "smsa": NodeType.USER,
     # Entra ID / Azure
     "aad_user": NodeType.AAD_USER,
     "aad_group": NodeType.AAD_GROUP,
@@ -47,10 +51,18 @@ _CLASS_MAP = {
     "aad_sp": NodeType.AAD_SP,
     "aad_device": NodeType.AAD_DEVICE,
     "azure_tenant": NodeType.AZ_TENANT,
+    "azure_mg": NodeType.AZ_RESOURCE,
     "azure_sub": NodeType.AZ_RESOURCE,
     "azure_rg": NodeType.AZ_RESOURCE,
     "azure_vm": NodeType.AZ_RESOURCE,
     "azure_kv": NodeType.AZ_RESOURCE,
+    "azure_aks": NodeType.AZ_RESOURCE,
+    "azure_automation": NodeType.AZ_RESOURCE,
+    "azure_webapp": NodeType.AZ_RESOURCE,
+    "azure_funcapp": NodeType.AZ_RESOURCE,
+    "azure_logicapp": NodeType.AZ_RESOURCE,
+    "azure_vmss": NodeType.AZ_RESOURCE,
+    "azure_acr": NodeType.AZ_RESOURCE,
 }
 
 
@@ -98,6 +110,8 @@ EDGE_DESCRIPTIONS: dict[str, str] = {
     "GenericWrite": "can modify (GenericWrite)",
     "WriteDACL": "can rewrite permissions (WriteDacl)",
     "WriteOwner": "can take ownership (WriteOwner)",
+    "OwnsLimitedRights": "owns (limited rights — Owner Rights ACE)",
+    "WriteOwnerLimitedRights": "can take ownership (limited rights — Owner Rights ACE)",
     "AllExtendedRights": "all extended rights",
     "ForceChangePassword": "can reset password",
     "AddMember": "can add members",
@@ -106,6 +120,8 @@ EDGE_DESCRIPTIONS: dict[str, str] = {
     "WriteShadowCredentials": "can add shadow credentials",
     "AddKeyCredentialLink": "can add shadow credentials",
     "ReadLAPSPassword": "can read LAPS password",
+    "SyncLAPSPassword": "can read the encrypted LAPS password",
+    "WriteAccountRestrictions": "can write account restrictions (UAC)",
     "ReadGMSAPassword": "can read gMSA password",
     # Replication
     "DCSync": "can DCSync (replicate secrets)",
@@ -118,15 +134,31 @@ EDGE_DESCRIPTIONS: dict[str, str] = {
     # Network / sessions
     "HasSession": "has an active session on",
     "AdminTo": "is local admin on",
+    "SQLAdmin": "is MSSQL sysadmin (code exec as service account) on",
     "CanRDP": "can RDP to",
     "CanPSRemote": "can PowerShell-remote to",
     "ExecuteDCOM": "can DCOM-execute on",
     # GPO / trust / SID history
     "GPLink": "GPO is linked to",
-    "TrustedBy": "is trusted by",
+    "CanApplyGPO": "can modify the GPO applying to",
+    "GPOAppliesTo": "GPO applies to (code exec on)",
+    "DCFor": "is a domain controller for",
+    "SameForestTrust": "has a same-forest trust with",
+    "CrossForestTrust": "has a cross-forest trust with",
+    "SpoofSIDHistory": "can spoof SID history into",
+    "AbuseTGTDelegation": "can abuse TGT delegation into",
     "HasSIDHistory": "has SID history of",
+    "AddAllowedToAct": "can configure RBCD on (→ compromise)",
     # ADCS
     "GoldenCert": "can forge certificates (Golden Cert)",
+    "ADCSGoldenCert": "can forge certificates (Golden Cert) for",
+    "HostsCAService": "hosts the CA service for",
+    "RootCAFor": "is a root CA for",
+    "NTAuthStoreFor": "is the NTAuth store for",
+    "TrustedForNTAuth": "is trusted for NT authentication by",
+    "EnterpriseCAFor": "is an enterprise CA published to",
+    "IssuedSignedBy": "was issued / signed by",
+    "DumpSMSAPassword": "can dump the sMSA password of",
     # Azure / Entra
     "SyncedToEntraUser": "is synced to Entra (Entra Connect)",
     "SyncedToADUser": "is synced from Entra",
@@ -136,12 +168,21 @@ EDGE_DESCRIPTIONS: dict[str, str] = {
     "AZOwns": "owns (Entra)",
     "AZRunsAs": "runs as",
     "AZManagedIdentity": "uses managed identity",
+    "AZContains": "contains",
+    "AZNodeResourceGroup": "node resource group",
     "AZContributor": "Contributor on",
     "AZOwner": "Owner on",
     "AZVMContributor": "VM Contributor on",
     "AZUserAccessAdministrator": "User Access Administrator on",
     "AZKeyVaultContributor": "Key Vault Contributor on",
     "AZKeyVaultAdministrator": "Key Vault Administrator on",
+    "AZGetSecrets": "read secrets in",
+    "AZGetKeys": "read keys in",
+    "AZGetCertificates": "read certificates in",
+    "AZExecuteCommand": "SYSTEM code execution (via Intune) on",
+    "AZMGAddMember": "can add members to (Entra Graph)",
+    "AZMGAddOwner": "can add owner to (Entra Graph)",
+    "AZAddSecret": "can add credentials to",
     "AZGlobalAdmin": "Global Administrator over",
     "AZRoleAssignment": "has Azure role on",
     "AZSubscriptionOwner": "Subscription Owner on",
@@ -165,8 +206,6 @@ def humanize_edge(label: str) -> str:
         return f"can write {label.split(':', 1)[1]}"
     if label.startswith("ADCS"):
         return f"ADCS abuse ({label})"
-    if label.startswith("TrustedBy"):
-        return "is trusted by" + (" (SID-filtered)" if "SID-filtered" in label else "")
     return label
 
 

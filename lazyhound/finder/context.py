@@ -15,7 +15,7 @@ from lazyhound.finder.stealth import StealthConfig
 class ScanContext:
     """Provides connectors, domain metadata, and a shared query cache."""
 
-    ldap: LDAPConnector
+    ldap: LDAPConnector | None = None
     dns: DNSConnector | None = None
     domain_dn: str = ""
     domain_sid: str = ""
@@ -24,6 +24,7 @@ class ScanContext:
     domain_functional_level: str = ""
     forest_name: str = ""
     config_naming_ctx: str = ""  # from rootDSE configurationNamingContext
+    collection: dict[str, Any] | None = None  # loaded collection (Entra source)
     stealth: StealthConfig = field(default_factory=StealthConfig)
     _cache: dict[str, Any] = field(default_factory=dict, repr=False)
     _cache_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -148,3 +149,60 @@ class ScanContext:
             if key not in self._cache:
                 self._cache[key] = results
             return self._cache[key]
+
+    # -- Entra accessors (collection-backed; empty without a collection) --
+
+    def get_ca_enrichment(self) -> list[dict[str, Any]]:
+        """CA (pki) objects from the loaded collection, with their ``adcs``
+        enrichment blocks. Empty without a collection."""
+        objs = (self.collection or {}).get("objects", []) or []
+        return [o for o in objs if o.get("object_class") == "pki"]
+
+    def get_computer_posture(self) -> list[dict[str, Any]]:
+        """Computer objects from the loaded collection (carry ``relay_posture``
+        when the crawl collected signing / WebClient / DC-registry data).
+        Empty without a collection."""
+        objs = (self.collection or {}).get("objects", []) or []
+        return [o for o in objs if o.get("object_class") == "computer"]
+
+    def _entra_objects(self, object_class: str) -> list[dict[str, Any]]:
+        objs = (self.collection or {}).get("objects", []) or []
+        return [o for o in objs if o.get("object_class") == object_class]
+
+    def get_entra_users(self) -> list[dict[str, Any]]:
+        return self._entra_objects("aad_user")
+
+    def get_entra_groups(self) -> list[dict[str, Any]]:
+        return self._entra_objects("aad_group")
+
+    def get_entra_service_principals(self) -> list[dict[str, Any]]:
+        return self._entra_objects("aad_sp")
+
+    def get_entra_apps(self) -> list[dict[str, Any]]:
+        return self._entra_objects("aad_app")
+
+    def get_entra_tenant(self) -> dict[str, Any] | None:
+        tenants = self._entra_objects("azure_tenant")
+        return tenants[0] if tenants else None
+
+    def has_entra_data(self) -> bool:
+        objs = (self.collection or {}).get("objects", []) or []
+        return any(str(o.get("object_class", "")).startswith("aad_") for o in objs)
+
+    def get_entra_role_assignments(self, high_value_only: bool = False) -> list[dict[str, Any]]:
+        """Active (standing or PIM-activated) directory role assignments."""
+        from lazyhound.finder.utils_pkg.azure_ingestor import get_azure_roles
+        roles = get_azure_roles(self.collection or {}, high_value_only=high_value_only)
+        return [r for r in roles if r.get("assignment_type") == "Active"]
+
+    def get_entra_pim_eligible(self, high_value_only: bool = False) -> list[dict[str, Any]]:
+        """PIM-eligible directory role assignments."""
+        from lazyhound.finder.utils_pkg.azure_ingestor import get_azure_roles
+        roles = get_azure_roles(self.collection or {}, high_value_only=high_value_only)
+        return [r for r in roles if r.get("assignment_type") == "Eligible (PIM)"]
+
+    def get_entra_owned_ids(self) -> set[str]:
+        """Object ids that are the target of an AZOwns edge (i.e. have an owner)."""
+        edges = (self.collection or {}).get("azure_edges", []) or []
+        return {e.get("target_id") for e in edges
+                if e.get("edge_type") == "AZOwns" and e.get("target_id")}

@@ -1216,3 +1216,103 @@ def check_certighost_advisory(ctx) -> list[Finding]:
             reference_url="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-54121",
         ),
     )]
+
+
+# ── adcs_015: ESC16 — CA-wide Security Extension disabled ──────────────────
+
+
+@register_check(
+    check_id="adcs_015",
+    name="CA Security Extension Disabled (ESC16)",
+    category=CheckCategory.ADCS,
+    description="CA strips szOID_NTDS_CA_SECURITY_EXT from all issued certs (CA-wide ESC9)",
+    tags=["privilege_escalation", "adcs"],
+)
+def check_esc16_security_ext_disabled(ctx) -> list[Finding]:
+    """Detect CAs that disable the SID security extension for every certificate.
+
+    When the OID szOID_NTDS_CA_SECURITY_EXT (1.3.6.1.4.1.311.25.2) appears in a
+    CA policy module's DisableExtensionList, the CA omits the requester-SID
+    security extension from EVERY certificate it issues.  That extension is
+    what KB5014754 strong certificate mapping relies on — disabling it CA-wide
+    turns every client-auth-capable template into an ESC9 (certificate mapping
+    bypass / impersonation).  The flag lives in the CA host registry; a CA
+    whose registry could not be read is reported as a lower-severity advisory.
+    """
+    cas = ctx.get_ca_enrichment()
+    if not cas:
+        return []
+
+    confirmed: list[str] = []
+    advisory: list[str] = []
+    for ca in cas:
+        name = ca.get("dNSHostName") or ca.get("name") or ca.get("cn", "?")
+        sed = (ca.get("adcs") or {}).get("security_ext_disabled")
+        if sed is True:
+            confirmed.append(name)
+        elif sed is None:
+            advisory.append(name)
+
+    findings: list[Finding] = []
+    if confirmed:
+        findings.append(Finding(
+            title=f"ESC16: {len(confirmed)} CA(s) Disable the Security Extension",
+            description=(
+                "These CAs list szOID_NTDS_CA_SECURITY_EXT "
+                "(1.3.6.1.4.1.311.25.2) in their policy module's "
+                "DisableExtensionList, so the requester-SID security extension "
+                "is stripped from every issued certificate. This neutralizes "
+                "KB5014754 strong certificate mapping CA-wide: any principal "
+                "able to enroll in a client-authentication template can obtain "
+                "a certificate that authenticates as another user (a CA-wide "
+                "ESC9)."
+            ),
+            severity=Severity.CRITICAL,
+            category=CheckCategory.ADCS,
+            check_id="adcs_015",
+            affected_objects=confirmed,
+            mitre=MitreAttack(
+                "T1649", "Steal or Forge Authentication Certificates",
+                "Credential Access",
+                known_tools=("Certipy",),
+            ),
+            remediation=Remediation(
+                "Remove the szOID_NTDS_CA_SECURITY_EXT OID from the CA policy "
+                "module's DisableExtensionList and enforce strong certificate "
+                "mapping (StrongCertificateBindingEnforcement=2): "
+                "certutil -setreg policy\\DisableExtensionList -1.3.6.1.4.1.311.25.2",
+                powershell="certutil -setreg policy\\DisableExtensionList -1.3.6.1.4.1.311.25.2",
+                reference_url="https://support.microsoft.com/en-us/topic/kb5014754",
+                effort="low",
+            ),
+        ))
+    if advisory:
+        findings.append(Finding(
+            title=f"ESC16 Advisory: {len(advisory)} CA(s) Require DisableExtensionList Review",
+            description=(
+                "The DisableExtensionList registry value for these CAs was not "
+                "collected or could not be read (no --adcs enrichment was run, "
+                "or Remote Registry was off / access was denied / the host was "
+                "unreachable). If szOID_NTDS_CA_SECURITY_EXT is present there, "
+                "the CA strips the SID security extension from all issued "
+                "certificates (ESC16 — a CA-wide ESC9). Verify manually."
+            ),
+            severity=Severity.INFO,
+            category=CheckCategory.ADCS,
+            check_id="adcs_015",
+            affected_objects=advisory,
+            details={"note": "Run 'certutil -getreg policy\\DisableExtensionList' on each CA host"},
+            mitre=MitreAttack(
+                "T1649", "Steal or Forge Authentication Certificates",
+                "Credential Access",
+                known_tools=("Certipy",),
+            ),
+            remediation=Remediation(
+                "Confirm the CA does not list szOID_NTDS_CA_SECURITY_EXT in "
+                "policy\\DisableExtensionList, and enforce strong certificate "
+                "mapping (KB5014754) on domain controllers.",
+                reference_url="https://support.microsoft.com/en-us/topic/kb5014754",
+                effort="low",
+            ),
+        ))
+    return findings

@@ -31,6 +31,7 @@ from lazyhound.formatting import (
     clean_panel,
     clean_table,
     pop_flag,
+    pop_flag_or_value,
     pop_option,
     pop_top_skip,
     show_banner,
@@ -89,18 +90,21 @@ _MAIN_GROUPS = [
 ]
 
 _COLLECT_COMMANDS = [
-    ("run", "[-D/--dc host] [-d/--domain fqdn] [-u/--username user] [-p/--password pw | -H/--nthash hash | -k/--ccache file] [-a/--auth ntlm|kerberos|simple] [-P/--port n] [-t/--timeout secs] [-q/--query-timeout secs] [-s/--stealth low|med|high] [-A/--all] [-C/--adcs] [-n/--network] [-N/--nodisabled] [-S/--slim]", "Run LDAP collection from DC (secret via flag, $LAZYHOUND_PASSWORD, or prompt; --adcs/--network/-A chain enrichment)"),
-    ("crawl", "[--targets all|dcs|servers|workstations] [--batch-size N]", "Session + local group enumeration via SMB"),
-    ("adcs", "", "CA-host ADCS enrichment (ESC6/7/8/11) of the loaded collection"),
-    ("clear", "--sessions | --local-admins | --adcs | --all", "Strip crawl-derived data from collection"),
+    ("run", "[dconly|all|hybrid|adcs|crawl|azure ...] [-D/--dc host] [-d/--domain fqdn] [-u/--username user] [-p/--password pw | -H/--nthash hash | -k/--ccache file] [-a/--auth ntlm|kerberos|simple] [-P/--port n] [-t/--timeout secs] [-q/--query-timeout secs] [-s/--stealth low|med|high] [-A/--all] [-C/--adcs] [-n/--network] [--azure --tenant <id> [--device-code|--azure-user <upn>|--client-id <id>] [--azure-secret] [--save-json [path]] [--combine-anyway]] [-N/--nodisabled] [-S/--slim]", "Collect AD and/or Azure in one run. Bare=DCOnly; all=on-prem (DCOnly+ADCS+Network); hybrid=AD+Azure; azure alone=Azure-only. Tokens or --flags, additive."),
+    ("dconly", "", "AD baseline collection (DCOnly) — alias for 'run' with AD only"),
+    ("crawl", "[--targets all|dcs|servers|workstations] [--batch-size N]", "Session + local group enumeration via SMB (adds +Network to the loaded collection)"),
+    ("adcs", "", "CA-host ADCS enrichment (ESC6/7/8/11) of the loaded collection (adds +ADCS)"),
+    ("mssql", "[--timeout secs] [--query-timeout secs]", "Enumerate MSSQL sysadmins via TDS (SQLAdmin edges) on the loaded collection (adds +MSSQL)"),
+    ("sccm", "", "Passive SCCM topology via LDAP (site server Tier Zero + container-write findings) on the loaded collection (adds +SCCM)"),
+    ("clear", "--sessions | --local-admins | --adcs | --mssql | --sccm | --azure | --all", "Strip crawl-derived / MSSQL / SCCM / Azure data from the loaded collection"),
     ("load", "<collection_id|file>", "Load a previous collection"),
     ("unload", "", "Unload the current collection from memory"),
     ("list", "", "List stored collections"),
     ("stats", "", "Quick collection summary (objects, realms, totals)"),
     ("delete", "<collection_id> | --all", "Delete a stored collection"),
     ("export", "[--bloodhound] [--azurehound] [--raw] -o <path>", "Export collection data (BloodHound .zip / AzureHound .json / raw)"),
-    ("import", "<bloodhound.zip|json> [--nodisabled] [--slim]", "Import BloodHound/raw data"),
-    ("azure", "<azurehound.json> | --run --tenant <id|domain> [--username <upn> | --device-code | --client-id <id>] [--nodisabled] [--slim]", "Collect Entra live via Graph (user or service-principal auth) or import AzureHound JSON"),
+    ("import", "<bloodhound.zip|json | azurehound.json> [--nodisabled] [--slim]", "Import BloodHound or AzureHound data as a fresh collection (auto-detected)"),
+    ("azure", "<azurehound.json> | --tenant <id|domain> [--device-code | --azure-user <upn> | --client-id <id>] [--save-json [path]] [--combine-anyway] [--nodisabled] [--slim]", "Add a live Entra collection (or AzureHound file) to the loaded collection — hybrid merge with match guardrail, or standalone. For a fresh hybrid run use 'run hybrid'."),
     ("options", "[key=value ...]", "View/set connection settings"),
     ("search", "", "Jump to the search menu (Ctrl+S)"),
     ("analyze", "", "Jump to the analyze menu"),
@@ -113,7 +117,7 @@ _COLLECT_COMMANDS = [
 
 _SCAN_COMMANDS = [
     ("run", "[--category CAT] [--check ID] [--exclude ID] [--profile strict|balanced|lenient] [--no-collection]", "Run security scan (collection-aware if one is loaded)"),
-    ("checks", "", "List available scan checks (75)"),
+    ("checks", "", "List available scan checks (85)"),
     ("list", "", "List past scans"),
     ("show", "<scan_id>", "Re-render stored scan results"),
     ("delete", "<scan_id> | --all", "Delete a stored scan"),
@@ -197,18 +201,28 @@ _CORE_OPTION_KEYS = ("dc", "domain", "username", "password", "nthash",
 # visible/settable via `options all`.
 _TRANSPORT_OPTION_KEYS = ("use_ssl", "use_start_tls", "validate_cert",
                           "timeout", "nameserver")
+# Entra/Azure identity — persisted like the on-prem connection keys so a hybrid
+# or Azure-only run works from stored state. Per-run --azure-* / --tenant /
+# --device-code flags override these. azure_auth (device|user|client) selects
+# the method when the command carries no explicit Azure auth flag. azure_secret
+# is the client-credential secret (masked); a ROPC user password is never
+# persisted here — it is prompted / read from $LAZYHOUND_PASSWORD.
+_AZURE_OPTION_KEYS = ("azure_tenant", "azure_client_id", "azure_username",
+                      "azure_secret", "azure_auth")
+_AZURE_AUTH_VALUES = ("device", "user", "client")
 # Derived caches — never presented as settable options.
 _DERIVED_OPTION_KEYS = ("dc_fqdn", "base_dn", "target_host")
 # Every key the options command recognises (guards state-restore so a stale DB
 # can't resurrect removed keys).
 _VALID_OPTION_KEYS = frozenset(
-    _CORE_OPTION_KEYS + _TRANSPORT_OPTION_KEYS + _DERIVED_OPTION_KEYS)
+    _CORE_OPTION_KEYS + _TRANSPORT_OPTION_KEYS + _AZURE_OPTION_KEYS
+    + _DERIVED_OPTION_KEYS)
 
 # Subcommands per verb. Launching is explicit: 'run' is a subcommand for the
 # four workflow verbs (search has no run — its actions are its subcommands). A
 # bare verb (or a first token that isn't a subcommand) shows the verb's help.
 VERB_SUBCOMMANDS = {
-    "collect": frozenset({"run", "crawl", "adcs", "load", "unload", "list", "stats",
+    "collect": frozenset({"run", "crawl", "adcs", "mssql", "sccm", "load", "unload", "list", "stats",
                           "delete", "clear", "import", "export", "azure", "options"}),
     "analyze": frozenset({"run", "shortest", "trace", "paths", "graph", "find",
                           "export", "checks"}),
@@ -695,6 +709,10 @@ class InteractiveShell:
     def _collect_dispatch(self, cmd: str, args: list[str]) -> None:
         if cmd == "run":
             self._collect_run(args)
+        elif cmd == "dconly":
+            # AD baseline alias — the Entra analog of `collect adcs`/`collect
+            # crawl`. Forwards to the run pipeline with the AD plane selected.
+            self._collect_run(["dconly"] + args)
         elif cmd == "crawl":
             if args and args[0] in ("status", "pause", "resume", "stop"):
                 self._collect_crawl_dispatch(args[0])
@@ -702,6 +720,10 @@ class InteractiveShell:
                 self._collect_crawl(args)
         elif cmd == "adcs":
             self._collect_adcs(args)
+        elif cmd == "mssql":
+            self._collect_mssql(args)
+        elif cmd == "sccm":
+            self._collect_sccm(args)
         elif cmd == "clear":
             self._collect_clear(args)
         elif cmd == "load":
@@ -736,17 +758,77 @@ class InteractiveShell:
             console.print(f"[red]Unknown command: {cmd}[/red]")
 
     def _collect_run(self, args: list[str]) -> None:
-        """Run LDAP collection from DC."""
+        """Collect — AD and/or Azure — per the plane/component grammar.
+
+        Planes/components are additive, given as positional tokens or --flags;
+        the stored method label is the union. ``all`` is on-prem only; Azure is
+        opt-in (azure/hybrid/--azure). AD runs first, then Azure folds in
+        (hybrid) with the match guardrail; if one plane fails the other is
+        still saved.
+        """
+        from lazyhound.finder.collect.collect_planes import resolve_collect_planes
         nodisabled = pop_flag(args, "--nodisabled", aliases=("-N",))
         slim = pop_flag(args, "--slim", aliases=("-S",))
-        # Optional post-collection enrichment chained onto the DCOnly run.
-        auto_adcs = pop_flag(args, "--adcs", aliases=("-C",))
-        auto_network = pop_flag(args, "--network", aliases=("-n",))
-        # 'collect all' = DCOnly + ADCS + network crawl.
-        if pop_flag(args, "--all", aliases=("-A",)):
-            auto_adcs = True
-            auto_network = True
+        planes = resolve_collect_planes(args)
 
+        # Azure-only flags (namespaced so they never collide with the AD bind).
+        combine_anyway = pop_flag(args, "--combine-anyway")
+        save_json = pop_flag_or_value(args, "--save-json")
+        azure_tokens = self._extract_azure_auth_tokens(args) if planes.azure else []
+
+        ran_ad_ok = False
+        if planes.ad:
+            ran_ad_ok = self._collect_ad_plane(
+                args, nodisabled=nodisabled, slim=slim,
+                auto_adcs=planes.adcs, auto_network=planes.network)
+
+        # MSSQL folds into the AD collection this run produced (needs its SPNs).
+        # Connect/query timeouts use defaults here; `collect mssql` takes its
+        # own --timeout / --query-timeout for fine control.
+        if planes.mssql and ran_ad_ok and self._collection_data is not None:
+            self._run_mssql_enumeration(self._connection_dict(), 5, 10)
+
+        # SCCM topology folds into the AD collection this run produced (it
+        # corroborates site servers against the collected computers).
+        if planes.sccm and ran_ad_ok and self._collection_data is not None:
+            self._run_sccm_collection(self._connection_dict())
+
+        if planes.azure:
+            entries = self._collect_azure_live(azure_tokens)
+            if entries:
+                # `collect run` is the FRESH verb: only merge Azure into the AD
+                # collection this same run just produced. Never fold into a
+                # previously-loaded collection (that is `collect azure`'s job),
+                # and never into a stale one when the AD plane failed.
+                self._ingest_azure_entries(
+                    entries, save_json=save_json,
+                    combine_anyway=combine_anyway,
+                    merge_into_loaded=(planes.ad and ran_ad_ok),
+                    nodisabled=nodisabled, slim=slim)
+
+    def _extract_azure_auth_tokens(self, args: list[str]) -> list[str]:
+        """Pop namespaced Azure auth flags from *args* and return a token list
+        for ``_collect_azure_live`` (translating --azure-user/--azure-secret to
+        its --username/--secret so they never collide with the AD bind's -u/-p)."""
+        toks: list[str] = []
+        for name in ("tenant", "client-id"):
+            v = pop_option(args, name)
+            if v:
+                toks += [f"--{name}", v]
+        au = pop_option(args, "azure-user")
+        if au:
+            toks += ["--username", au]
+        asec = pop_option(args, "azure-secret")
+        if asec:
+            toks += ["--secret", asec]
+        if pop_flag(args, "--device-code"):
+            toks.append("--device-code")
+        return toks
+
+    def _collect_ad_plane(self, args: list[str], *, nodisabled: bool, slim: bool,
+                          auto_adcs: bool, auto_network: bool) -> bool:
+        """Collect the AD (LDAP) plane: DCOnly [+ADCS] [+Network]. Returns True
+        on success, False on failure (so a combined run can still do Azure)."""
         # Shape B: connection flags apply to THIS run only (ephemeral — they are
         # not persisted; 'options key=value' is the persistent path). A flag
         # overrides the stored option for the run.
@@ -804,7 +886,7 @@ class InteractiveShell:
         query_timeout = _opt_timeout("query-timeout", "q")
 
         if not self._ensure_credentials(operation="collect"):
-            return
+            return False
         conn = self._connection_dict()
         dc = conn.get("dc", "")
         domain = conn.get("domain", "")
@@ -817,7 +899,7 @@ class InteractiveShell:
             stealth_cfg = get_preset(stealth)
         except ValueError as e:
             console.print(f"[red]{e}[/red]")
-            return
+            return False
         console.print(
             f"\n[bold yellow]Stealth: {stealth.upper()}[/bold yellow] — "
             f"{stealth_cfg.summary()}"
@@ -826,7 +908,7 @@ class InteractiveShell:
         # LDAP connection and auth prompts
         ldap_opts = self._prompt_ldap_connection()
         if ldap_opts is None:
-            return
+            return False
         port = ldap_opts["port"]
         use_ssl = ldap_opts["use_ssl"]
         use_start_tls = ldap_opts["use_start_tls"]
@@ -926,11 +1008,15 @@ class InteractiveShell:
             if auto_network:
                 self._collect_crawl(["--targets", "all"])
 
+            return True
+
         except ImportError as e:
             console.print(f"[red]Missing dependency: {e}[/red]")
             console.print("[dim]Install it with: pip install ldap3[/dim]")
+            return False
         except Exception as e:
             console.print(f"[red]Collection failed: {e}[/red]")
+            return False
 
     # ------------------------------------------------------------------
     # Crawl — session + local group enumeration via SMB
@@ -1208,6 +1294,120 @@ class InteractiveShell:
         timeout = int(pop_option(tokens, "smb-timeout", "5"))
         self._run_adcs_enrichment(self._connection_dict(), timeout)
 
+    def _collect_mssql(self, args: list[str]) -> None:
+        """`collect mssql` — enumerate MSSQL sysadmins on the loaded collection.
+
+        Discovers instances from MSSQLSvc SPNs, authenticates with the current
+        AD identity, reads server sysadmin membership, and attaches the result
+        (``sql_admins`` + ``mssql_stats``) so analyze can draw SQLAdmin edges
+        and raise findings. Opt-in and never part of ``collect run all``.
+        """
+        if self._collection_data is None:
+            console.print("[red]No collection loaded. Run 'collect run' or "
+                          "'collect load <id>' first.[/red]")
+            return
+        if not self._ensure_credentials(operation="smb"):
+            return
+        tokens = list(args)
+        timeout = int(pop_option(tokens, "timeout", "5"))
+        query_timeout = int(pop_option(tokens, "query-timeout", "10"))
+        self._run_mssql_enumeration(self._connection_dict(), timeout,
+                                    query_timeout)
+
+    def _run_mssql_enumeration(self, conn: dict, timeout: int,
+                               query_timeout: int) -> None:
+        from lazyhound.finder.connectors import mssql as mssql_mod
+        from lazyhound.finder.collect.collection_meta import (
+            compose_collection_method,
+        )
+
+        objects = self._collection_data.get("objects", [])
+        instances = mssql_mod.discover_instances(objects)
+        console.print("\n[bold cyan]MSSQL SQLAdmin — sysadmin enumeration "
+                      "via TDS[/bold cyan]\n")
+        if not instances:
+            console.print("[yellow]No MSSQLSvc SPNs in the loaded collection "
+                          "— nothing to enumerate.[/yellow]")
+            return
+        console.print(f"Discovered {len(instances)} MSSQL instance(s) from "
+                      "MSSQLSvc SPNs; authenticating with the AD identity...")
+
+        sql_admins, stats = mssql_mod.collect_mssql(
+            objects, conn, timeout=timeout, query_timeout=query_timeout)
+
+        self._collection_data["sql_admins"] = sql_admins
+        meta = self._collection_data.setdefault("meta", {})
+        meta["mssql_stats"] = stats
+        meta["collection_method"] = compose_collection_method(meta)
+        self._update_collection_in_db()
+
+        console.print(
+            f"[green]MSSQL enumeration complete: {stats['reachable']}/"
+            f"{stats['instances']} instance(s) reachable, "
+            f"{stats['edges']} SQLAdmin edge(s). "
+            f"Method: {meta['collection_method']}[/green]")
+        if sql_admins:
+            console.print("[dim]Re-run 'analyze run' to see SQLAdmin findings "
+                          "and paths.[/dim]")
+
+    def _collect_sccm(self, args: list[str]) -> None:
+        """`collect sccm` — passive SCCM topology enrichment of the loaded
+        collection.
+
+        Reads the AD System Management container over LDAP (site server[s] via
+        its DACL, management points, sites), tags the corroborated primary site
+        server Tier Zero, and attaches ``sccm_stats`` so analyze surfaces the
+        site-takeover findings. Opt-in and never part of ``collect run all``.
+        """
+        if self._collection_data is None:
+            console.print("[red]No collection loaded. Run 'collect run' or "
+                          "'collect load <id>' first.[/red]")
+            return
+        if not self._ensure_credentials(operation="ldap"):
+            return
+        self._run_sccm_collection(self._connection_dict())
+
+    def _run_sccm_collection(self, conn: dict) -> None:
+        from lazyhound.finder.collect.sccm_collect import (
+            collect_sccm_objects, connect_ldap, merge_sccm_into_collection,
+        )
+
+        console.print("\n[bold cyan]SCCM — passive topology via LDAP[/bold cyan]\n")
+        try:
+            connection, base_dn = connect_ldap(conn)
+        except Exception as exc:  # noqa: BLE001 - report and continue
+            console.print(f"[red]LDAP bind failed: {exc}[/red]")
+            return
+        try:
+            objects = collect_sccm_objects(connection, base_dn)
+        finally:
+            try:
+                connection.unbind()
+            except Exception:
+                pass
+
+        if not objects:
+            console.print("[yellow]No SCCM data in AD (System Management "
+                          "container absent, or the SCCM schema extension is "
+                          "not applied). Nothing added.[/yellow]")
+            return
+
+        merge_sccm_into_collection(self._collection_data, objects)
+        if hasattr(self, "_query_index"):
+            self._query_index = None
+        self._update_collection_in_db()
+        stats = self._collection_data["meta"]["sccm_stats"]
+        servers = sum(
+            1 for o in self._collection_data.get("objects", [])
+            if (o.get("properties") or {}).get("sccm_role") == "primary_site_server")
+        console.print(
+            f"[green]SCCM collection complete: {stats['management_points']} "
+            f"management point(s), {stats['sites']} site(s), {servers} primary "
+            f"site server(s) identified. "
+            f"Method: {self._collection_data['meta']['collection_method']}[/green]")
+        console.print("[dim]Re-run 'analyze run' to see SCCM site-takeover "
+                      "findings.[/dim]")
+
     def _run_adcs_enrichment(self, conn: dict, timeout: int) -> None:
         """CA-host ADCS enrichment: gather ESC6/7/8/11 data and merge it into
         the loaded collection so analyze/report can surface it offline."""
@@ -1465,14 +1665,18 @@ class InteractiveShell:
         clear_sessions = pop_flag(tokens, "--sessions")
         clear_local_admins = pop_flag(tokens, "--local-admins")
         clear_adcs = pop_flag(tokens, "--adcs")
+        clear_sccm = pop_flag(tokens, "--sccm")
+        clear_azure = pop_flag(tokens, "--azure")
         clear_all = pop_flag(tokens, "--all")
 
         if clear_all:
             clear_sessions = True
             clear_local_admins = True
             clear_adcs = True
+            clear_sccm = True
 
-        if not clear_sessions and not clear_local_admins and not clear_adcs:
+        if not clear_sessions and not clear_local_admins and not clear_adcs \
+                and not clear_sccm and not clear_azure:
             # Interactive menu
             sess_count = len(self._collection_data.get("sessions", []))
             lg_count = len(self._collection_data.get("local_group_members", []))
@@ -1520,6 +1724,37 @@ class InteractiveShell:
                     n += 1
             meta.pop("adcs_enrichment", None)
             cleared.append(f"ADCS enrichment on {n} CA(s)")
+
+        if clear_sccm:
+            objs = self._collection_data.get("objects", [])
+            before = len(objs)
+            self._collection_data["objects"] = [
+                o for o in objs
+                if not str(o.get("object_class", "")).startswith("sccm_")
+            ]
+            removed = before - len(self._collection_data["objects"])
+            untagged = 0
+            for o in self._collection_data["objects"]:
+                if (o.get("properties") or {}).pop("sccm_role", None) is not None:
+                    untagged += 1
+            meta.pop("sccm_stats", None)
+            cleared.append(f"SCCM topology ({removed} object(s), "
+                           f"{untagged} site-server tag(s))")
+
+        if clear_azure:
+            objs = self._collection_data.get("objects", [])
+            before = len(objs)
+            self._collection_data["objects"] = [
+                o for o in objs
+                if not str(o.get("object_class", "")).startswith(("aad_", "azure_"))
+            ]
+            n = before - len(self._collection_data["objects"])
+            self._collection_data.pop("azure_objects", None)
+            self._collection_data.pop("azure_edges", None)
+            self._collection_data.pop("hybrid_edges", None)
+            meta.pop("azure_stats", None)
+            meta.pop("azure_ingested_at", None)
+            cleared.append(f"Azure plane ({n} object(s))")
 
         # Recompose the method label from the remaining markers.
         from lazyhound.finder.collect.collection_meta import compose_collection_method
@@ -1982,6 +2217,25 @@ class InteractiveShell:
             if isinstance(raw, dict) and isinstance(raw.get("objects"), list):
                 return raw  # already a lazyhound collection
 
+            # AzureHound JSON — a bare [{kind,data}] array, a {meta.type=azure}
+            # payload, or a {data:[{kind,...}]} wrapper. Stand it up standalone.
+            def _ah(entries) -> bool:
+                return isinstance(entries, list) and any(
+                    isinstance(e, dict) and "kind" in e for e in entries[:20])
+
+            is_azurehound = (
+                (isinstance(raw, list) and _ah(raw))
+                or (isinstance(raw, dict)
+                    and ((raw.get("meta") or {}).get("type") == "azure"
+                         or _ah(raw.get("data"))))
+            )
+            if is_azurehound:
+                from lazyhound.finder.utils_pkg.azure_ingestor import (
+                    AzureHoundIngestor, load_azurehound_file)
+                ing = AzureHoundIngestor()
+                ing.load_entries(load_azurehound_file(path))
+                return ing.to_standalone()
+
         from lazyhound.finder.utils_pkg.bh_converter import import_bloodhound
         with tempfile.TemporaryDirectory(
             prefix="lazyhound_import_", dir=self._project_tmp_dir()
@@ -2045,29 +2299,69 @@ class InteractiveShell:
             f"({self._collection_domain}) — loaded.[/green]"
         )
 
-    def _azure_device_code(self, tenant: str, client_id: str) -> str:
-        """Device-code sign-in: print the code/URL, then wait for approval."""
+    def _azure_device_code(self, tenant: str, client_id: str, *,
+                           return_refresh: bool = False):
+        """Device-code sign-in: print the code/URL, then wait for approval.
+        With return_refresh, returns (access_token, refresh_token | None)."""
         from lazyhound.finder.collect.azure_auth import (
             acquire_token_device_code, GRAPH_SCOPE)
         return acquire_token_device_code(
-            tenant, client_id, scope=GRAPH_SCOPE,
+            tenant, client_id, scope=GRAPH_SCOPE, return_refresh=return_refresh,
             on_prompt=lambda msg: console.print(f"[bold cyan]{msg}[/bold cyan]"))
+
+    def _acquire_azure_tokens(self, flow: str, tenant: str, client_id: str, *,
+                              secret: str = "", username: str = "",
+                              password: str = ""):
+        """Return (graph_token, arm_token_or_None).
+
+        The Graph token is required — acquisition errors propagate. The ARM token
+        is best-effort: on any failure (e.g. no Azure RBAC, or a device-code
+        client not consented for ARM) we warn and return None, so AzureRM
+        collection is simply skipped (Entra-only), per the warn-and-continue
+        contract."""
+        from lazyhound.finder.collect.azure_auth import (
+            acquire_token_client_credentials, acquire_token_password,
+            acquire_token_by_refresh, ARM_SCOPE, GRAPH_SCOPE, AzureAuthError)
+        arm = None
+        if flow == "device":
+            graph, refresh = self._azure_device_code(
+                tenant, client_id, return_refresh=True)
+            if refresh:
+                try:
+                    arm = acquire_token_by_refresh(
+                        tenant, refresh, client_id, scope=ARM_SCOPE)
+                except AzureAuthError as e:
+                    console.print(f"[dim]ARM token unavailable ({e}); Entra only.[/dim]")
+        elif flow == "password":
+            graph = acquire_token_password(
+                tenant, username, password, client_id, scope=GRAPH_SCOPE)
+            try:
+                arm = acquire_token_password(
+                    tenant, username, password, client_id, scope=ARM_SCOPE)
+            except AzureAuthError as e:
+                console.print(f"[dim]ARM token unavailable ({e}); Entra only.[/dim]")
+        else:  # client credentials (service principal)
+            graph = acquire_token_client_credentials(
+                tenant, client_id, secret, scope=GRAPH_SCOPE)
+            try:
+                arm = acquire_token_client_credentials(
+                    tenant, client_id, secret, scope=ARM_SCOPE)
+            except AzureAuthError as e:
+                console.print(f"[dim]ARM token unavailable ({e}); Entra only.[/dim]")
+        return graph, arm
 
     def _collect_azure_live(self, tokens: list[str]):
         """Authenticate to a tenant and pull an Entra collection via MS Graph.
 
-        Writes the result as an azurehound-format .json and returns its path
-        (so the caller can ingest it through the normal file path). Returns None
-        on bad args or collection failure.
+        Returns the collected AzureHound entries as an in-memory list (the
+        caller ingests them directly — no intermediate file). Returns None on
+        bad args or collection failure.
         """
-        import json as _json
         try:
             from lazyhound.finder.collect.azure_auth import (
-                acquire_token_client_credentials, acquire_token_password,
-                acquire_token_device_code, GRAPH_SCOPE, PUBLIC_CLIENT_ID,
-                AzureAuthError, AzureMfaRequired)
+                PUBLIC_CLIENT_ID, AzureAuthError, AzureMfaRequired)
             from lazyhound.finder.collect.azure_collector import (
-                GraphClient, collect_entra, AzureCollectError)
+                collect_azure, AzureCollectError)
         except ModuleNotFoundError as e:
             console.print(f"[red]Live Azure collection needs the '{e.name}' "
                           f"package, which isn't installed.[/red]")
@@ -2075,13 +2369,41 @@ class InteractiveShell:
                           "(or reinstall lazyhound to pull current deps)[/dim]")
             return None
 
-        tenant = pop_option(tokens, "tenant", "")
-        client_id = pop_option(tokens, "client-id", "")
-        secret = pop_option(tokens, "secret", "")
-        username = pop_option(tokens, "username", "")
+        # Per-run flags first; capture which were explicitly supplied so they
+        # win over stored azure_auth. Then fall back to the persisted azure_*
+        # options — EXCEPT the ROPC password, which is never stored (it is
+        # prompted / read from $LAZYHOUND_PASSWORD).
+        f_tenant = pop_option(tokens, "tenant", "")
+        f_client = pop_option(tokens, "client-id", "")
+        f_secret = pop_option(tokens, "secret", "")
+        f_user = pop_option(tokens, "username", "")
         password = pop_option(tokens, "password", "")
-        use_device = pop_flag(tokens, "--device-code")
-        output = pop_option(tokens, "o", "")
+        f_device = pop_flag(tokens, "--device-code")
+
+        opts = getattr(self, "_options", None) or {}
+        tenant = f_tenant or opts.get("azure_tenant", "")
+        client_id = f_client or opts.get("azure_client_id", "")
+        secret = f_secret or opts.get("azure_secret", "")
+        username = f_user or opts.get("azure_username", "")
+        stored_auth = str(opts.get("azure_auth", "") or "").lower()
+
+        # Method precedence: an explicit per-run flag, then stored azure_auth,
+        # then legacy inference from whichever credential is present.
+        if f_device:
+            method = "device"
+        elif f_user:
+            method = "user"
+        elif f_client:
+            method = "client"
+        elif stored_auth in _AZURE_AUTH_VALUES:
+            method = stored_auth
+        elif username:
+            method = "user"
+        elif client_id:
+            method = "client"
+        else:
+            method = ""
+
         if not tenant:
             console.print("[red]Usage: azure --run --tenant <id|domain> "
                           "(--username <upn> | --device-code | --client-id <id>)[/red]")
@@ -2090,9 +2412,10 @@ class InteractiveShell:
             return None
 
         try:
-            if use_device:
-                token = self._azure_device_code(tenant, client_id or PUBLIC_CLIENT_ID)
-            elif username:
+            if method == "device":
+                graph_token, arm_token = self._acquire_azure_tokens(
+                    "device", tenant, client_id or PUBLIC_CLIENT_ID)
+            elif method == "user":
                 if not password:
                     try:
                         password = self._ask_secret(
@@ -2102,13 +2425,15 @@ class InteractiveShell:
                         return None
                 console.print(f"[dim]Authenticating to {tenant} as {username}…[/dim]")
                 try:
-                    token = acquire_token_password(
-                        tenant, username, password, client_id or PUBLIC_CLIENT_ID)
+                    graph_token, arm_token = self._acquire_azure_tokens(
+                        "password", tenant, client_id or PUBLIC_CLIENT_ID,
+                        username=username, password=password)
                 except AzureMfaRequired:
                     console.print("[yellow]MFA/interaction required — falling back "
                                   "to device-code sign-in…[/yellow]")
-                    token = self._azure_device_code(tenant, client_id or PUBLIC_CLIENT_ID)
-            elif client_id:
+                    graph_token, arm_token = self._acquire_azure_tokens(
+                        "device", tenant, client_id or PUBLIC_CLIENT_ID)
+            elif method == "client":
                 if not secret:
                     try:
                         secret = self._ask_secret(
@@ -2120,15 +2445,20 @@ class InteractiveShell:
                     console.print("[red]No client secret provided.[/red]")
                     return None
                 console.print(f"[dim]Authenticating to {tenant} (service principal)…[/dim]")
-                token = acquire_token_client_credentials(
-                    tenant, client_id, secret, scope=GRAPH_SCOPE)
+                graph_token, arm_token = self._acquire_azure_tokens(
+                    "client", tenant, client_id, secret=secret)
             else:
                 console.print("[red]Choose an auth method: --username <upn> "
                               "(supplied creds), --device-code, or --client-id <id> "
                               "(service principal).[/red]")
                 return None
-            console.print("[dim]Collecting Entra objects via Microsoft Graph…[/dim]")
-            entries = collect_entra(GraphClient(token))
+            if arm_token:
+                console.print("[dim]Collecting Entra + AzureRM via Microsoft Graph "
+                              "and ARM…[/dim]")
+            else:
+                console.print("[dim]Collecting Entra objects via Microsoft Graph "
+                              "(AzureRM skipped — no ARM token / no Azure RBAC)…[/dim]")
+            entries = collect_azure(graph_token, arm_token)
         except (AzureAuthError, AzureCollectError) as e:
             console.print(f"[red]Azure collection failed: {e}[/red]")
             return None
@@ -2140,20 +2470,8 @@ class InteractiveShell:
             console.print("[yellow]Collection returned no Entra objects.[/yellow]")
             return None
 
-        payload = {"meta": {"type": "azure", "count": len(entries)}, "data": entries}
-        if not output:
-            safe = tenant.replace("/", "_").replace(" ", "_")
-            output = self._default_output_path("exports", f"azurehound_{safe}.json") \
-                if hasattr(self, "_default_output_path") else f"azurehound_{safe}.json"
-        out_path = Path(self._prompt_export_path(output) if hasattr(self, "_prompt_export_path")
-                        else output)
-        try:
-            out_path.write_text(_json.dumps(payload, indent=2), encoding="utf-8")
-        except Exception as e:
-            console.print(f"[red]Could not write collected data: {e}[/red]")
-            return None
-        console.print(f"[green]Collected {len(entries)} Entra entries → {out_path}[/green]")
-        return out_path
+        console.print(f"[dim]Collected {len(entries)} Entra entries.[/dim]")
+        return entries
 
     def _collect_ingest_azure(self, args: list[str]) -> None:
         """Ingest AzureHound data — either collected live (--run) or from a file.
@@ -2166,39 +2484,109 @@ class InteractiveShell:
         tokens = list(args)
         nodisabled = pop_flag(tokens, "--nodisabled")
         slim = pop_flag(tokens, "--slim")
-        if pop_flag(tokens, "--run"):
-            path = self._collect_azure_live(tokens)
-            if not path:
+        combine_anyway = pop_flag(tokens, "--combine-anyway")
+        save_json = pop_flag_or_value(tokens, "--save-json")
+        if save_json is None:
+            save_json = pop_option(tokens, "o", "") or None
+        legacy_run = pop_flag(tokens, "--run")
+        if legacy_run:
+            console.print("[yellow]Note: 'collect azure --run' is deprecated — use "
+                          "'collect run --azure' / 'collect run hybrid' for a fresh "
+                          "collection, or 'collect azure --tenant …' to add Entra to "
+                          "the loaded collection. Proceeding…[/yellow]")
+        # Live when --run (legacy) or a --tenant is given; otherwise a file path.
+        live = legacy_run or any(t in ("--tenant", "-tenant") for t in tokens)
+        if live:
+            entries = self._collect_azure_live(tokens)
+            if not entries:
                 return
         elif not tokens:
             console.print("[red]Usage: azure <azurehound.json>   |   "
-                          "azure --run --tenant <id> --client-id <id>[/red]")
-            console.print("[dim]--run collects live via Microsoft Graph (service "
-                          "principal). Without --run, imports an azurehound JSON "
-                          "file. Either merges into a loaded AD collection (hybrid) "
-                          "or creates a standalone Azure collection.[/dim]")
+                          "azure --tenant <id|domain> (--device-code | "
+                          "--username <upn> | --client-id <id>)[/red]")
+            console.print("[dim]With --tenant, adds a live Entra collection to the "
+                          "loaded collection (hybrid) or stands one up standalone. "
+                          "With a file path, imports an azurehound JSON. For a fresh "
+                          "hybrid collection in one step, use 'collect run hybrid'.[/dim]")
             return
         else:
             path = Path(tokens[0]).expanduser()
             if not path.is_file():
                 console.print(f"[red]File not found: {path}[/red]")
                 return
-        from lazyhound.finder.utils_pkg.azure_ingestor import AzureHoundIngestor
+            from lazyhound.finder.utils_pkg.azure_ingestor import load_azurehound_file
+            try:
+                entries = load_azurehound_file(path)
+            except Exception as e:
+                console.print(f"[red]AzureHound ingest failed: {e}[/red]")
+                return
+
+        self._ingest_azure_entries(entries, save_json=(save_json or None),
+                                   combine_anyway=combine_anyway,
+                                   nodisabled=nodisabled, slim=slim)
+
+    def _ingest_azure_entries(self, entries, *, save_json=None,
+                              combine_anyway=False, merge_into_loaded=True,
+                              nodisabled=False, slim=False):
+        """Ingest in-memory AzureHound entries.
+
+        Optionally writes the raw AzureHound capture (``save_json``), then
+        merges into a loaded AD collection (hybrid, gated by the match
+        guardrail) or stands up a standalone Azure collection, saves it, and
+        loads it. Returns the collection dict, or None on cancel/failure.
+        """
+        from lazyhound.finder.utils_pkg.azure_ingestor import (
+            AzureHoundIngestor, classify_hybrid_match)
 
         ing = AzureHoundIngestor()
         try:
-            ing.load(path)
+            ing.load_entries(entries)
         except Exception as e:
             console.print(f"[red]AzureHound ingest failed: {e}[/red]")
-            return
+            return None
 
-        if self._collection_data and self._collection_data.get("objects"):
+        # Optional raw AzureHound capture. save_json is a path, or True (bare
+        # --save-json) meaning auto-derive a default under exports/.
+        if save_json:
+            if save_json is True:
+                safe = (ing._tenant_domain or ing._tenant_name
+                        or ing._tenant_id or "azure").replace("/", "_").replace(" ", "_")
+                name = f"azurehound_{safe}.json"
+                save_json = (self._default_output_path("exports", name)
+                             if hasattr(self, "_default_output_path") else name)
+            payload = {"meta": {"type": "azure", "count": len(entries)}, "data": entries}
+            try:
+                Path(save_json).expanduser().write_text(
+                    json.dumps(payload, indent=2), encoding="utf-8")
+                console.print(f"[dim]Raw AzureHound capture written → {save_json}[/dim]")
+            except Exception as e:
+                console.print(f"[yellow]Could not write --save-json capture: {e}[/yellow]")
+
+        loaded = merge_into_loaded and bool(
+            self._collection_data and self._collection_data.get("objects"))
+        combine = True
+        if loaded:
+            verdict, s_count, m_count = classify_hybrid_match(ing, self._collection_data)
+            if verdict == "match":
+                console.print(f"[green]Azure matches AD ({m_count} "
+                              f"identit{'y' if m_count == 1 else 'ies'} bridged), "
+                              f"continuing.[/green]")
+            elif verdict == "cloud_only":
+                console.print("[dim]Cloud-only tenant (no synced identities) — "
+                              "combining; no cross-realm links.[/dim]")
+            else:  # mismatch
+                combine = self._resolve_hybrid_mismatch(s_count, combine_anyway)
+                if combine is None:
+                    console.print("[yellow]Cancelled.[/yellow]")
+                    return None
+
+        if loaded and combine:
             import copy
             data = ing.merge(copy.deepcopy(self._collection_data))
             mode = "hybrid (merged into loaded collection)"
         else:
             data = ing.to_standalone()
-            mode = "standalone Azure"
+            mode = "standalone Azure (kept separate)" if loaded else "standalone Azure"
 
         if nodisabled:
             from lazyhound.finder.collect.postprocess import drop_disabled
@@ -2213,7 +2601,7 @@ class InteractiveShell:
             cid = self._finder_history.save_collection(data, log_path="")
         except Exception as e:
             console.print(f"[red]Could not save Azure collection: {e}[/red]")
-            return
+            return None
 
         self._reset_collection_state()
         self._collection_data = data
@@ -2225,6 +2613,36 @@ class InteractiveShell:
         console.print(
             f"[green]AzureHound ingested ({mode}) as collection {cid} "
             f"({self._collection_domain}) — {az_obj} Azure objects, loaded.[/green]")
+        return data
+
+    def _resolve_hybrid_mismatch(self, s_count: int, combine_anyway: bool):
+        """Decide how to handle an Entra tenant that does not match the loaded
+        AD environment. Returns True (combine), False (keep separate), or None
+        (cancel). Headless defaults to keep-separate unless --combine-anyway."""
+        if combine_anyway:
+            return True
+        msg = (f"Warning: the Entra tenant does not appear to belong to this AD "
+               f"environment ({s_count} synced "
+               f"identit{'y' if s_count == 1 else 'ies'} resolve to a different "
+               f"on-prem).")
+        headless = (not getattr(self, "_interactive", True)) or \
+            not getattr(self, "_stdin_is_tty", True)
+        if headless:
+            console.print(f"[yellow]{msg} Keeping them separate — use "
+                          f"--combine-anyway to override.[/yellow]")
+            return False
+        console.print(f"[yellow]{msg}[/yellow]")
+        try:
+            choice = input("  [1] Keep separate  ·  [2] Combine anyway  ·  "
+                           "[c] Cancel  [1]: ").strip() or "1"
+        except (EOFError, KeyboardInterrupt):
+            console.print()
+            return None
+        if choice == "2":
+            return True
+        if choice.lower() == "c":
+            return None
+        return False
 
     def _collect_delete(self, args: list[str]) -> None:
         if not args:
@@ -2367,11 +2785,24 @@ class InteractiveShell:
         console.print("[dim]  Edit the 'scoring:' section of lazyhound.yml, or use "
                       "'scan run --profile strict|balanced|lenient' for a one-off.[/dim]")
 
+    def _collection_has_entra(self) -> bool:
+        """True when the loaded collection carries Entra (aad_*/azure_*) objects."""
+        data = self._collection_data
+        if not data:
+            return False
+        return any(str(o.get("object_class", "")).startswith(("aad_", "azure_"))
+                   for o in data.get("objects", []))
+
     def _scan_run(self, args: list[str]) -> None:
         """Run live security scan."""
-        if not self._ensure_credentials(operation="scan"):
-            return
         conn = self._connection_dict()
+        # Entra-only: no DC configured but an Entra collection is loaded -> scan
+        # cloud posture from the collection, no LDAP connection or cred prompt.
+        entra_only = (not conn.get("dc")) and self._collection_has_entra()
+        if not entra_only:
+            if not self._ensure_credentials(operation="scan"):
+                return
+            conn = self._connection_dict()
 
         category = pop_option(args, "category")
         check_id = pop_option(args, "check")
@@ -2384,28 +2815,37 @@ class InteractiveShell:
         from lazyhound.finder.finder_models import set_scoring_profile
         set_scoring_profile(self._build_scoring_profile(profile_override))
 
-        # LDAP connection and auth prompts
-        ldap_opts = self._prompt_ldap_connection()
-        if ldap_opts is None:
-            return
-        port = ldap_opts["port"]
-        use_ssl = ldap_opts["use_ssl"]
-        use_start_tls = ldap_opts["use_start_tls"]
-        auth_method = ldap_opts["auth_method"]
-
-        auto_negotiate = ldap_opts.get("auto_negotiate", False)
-        if auto_negotiate:
-            mode_label = "auto-detect"
-        elif use_ssl:
-            mode_label = "SSL"
-        elif use_start_tls:
-            mode_label = "StartTLS"
+        # LDAP connection and auth prompts (skipped entirely in Entra-only mode)
+        if entra_only:
+            port = 389
+            use_ssl = use_start_tls = auto_negotiate = False
+            auth_method = ""
+            ldap_opts = {"port": port, "use_ssl": False, "use_start_tls": False,
+                         "auth_method": "", "auto_negotiate": False}
+            console.print("\n[bold cyan]Starting Entra-only posture scan "
+                          "(no DC configured)...[/bold cyan]")
         else:
-            mode_label = "plaintext"
-        console.print(
-            f"\n[bold cyan]Starting security scan against {conn.get('dc')}:{port} "
-            f"({mode_label}) auth={self._effective_auth_label(auth_method)}...[/bold cyan]"
-        )
+            ldap_opts = self._prompt_ldap_connection()
+            if ldap_opts is None:
+                return
+            port = ldap_opts["port"]
+            use_ssl = ldap_opts["use_ssl"]
+            use_start_tls = ldap_opts["use_start_tls"]
+            auth_method = ldap_opts["auth_method"]
+
+            auto_negotiate = ldap_opts.get("auto_negotiate", False)
+            if auto_negotiate:
+                mode_label = "auto-detect"
+            elif use_ssl:
+                mode_label = "SSL"
+            elif use_start_tls:
+                mode_label = "StartTLS"
+            else:
+                mode_label = "plaintext"
+            console.print(
+                f"\n[bold cyan]Starting security scan against {conn.get('dc')}:{port} "
+                f"({mode_label}) auth={self._effective_auth_label(auth_method)}...[/bold cyan]"
+            )
 
         try:
             from lazyhound.finder.scan.scanner import Scanner
@@ -2443,7 +2883,10 @@ class InteractiveShell:
             if category:
                 app_cfg.scan.categories = [c.strip() for c in category.split(",")]
 
-            use_collection = None if no_collection else self._collection_data
+            # Entra-only always uses the collection (it is the data source);
+            # otherwise --no-collection disables collection-aware enrichment.
+            use_collection = (self._collection_data if entra_only
+                              else (None if no_collection else self._collection_data))
             scanner = Scanner(app_cfg, collection=use_collection)
             result = scanner.run()
             if use_collection:
@@ -4456,7 +4899,7 @@ class InteractiveShell:
 
     @staticmethod
     def _mask_option(key: str, val: Any) -> Any:
-        if key in ("password", "nthash") and val not in (None, ""):
+        if key in ("password", "nthash", "azure_secret") and val not in (None, ""):
             return "********"
         return val
 
@@ -4471,7 +4914,8 @@ class InteractiveShell:
             table.add_column("Value", min_width=18)
             table.add_column("", style="dim", width=8)
             for group, keys in (("Connection", _CORE_OPTION_KEYS),
-                                ("Transport", _TRANSPORT_OPTION_KEYS)):
+                                ("Transport", _TRANSPORT_OPTION_KEYS),
+                                ("Entra / Azure", _AZURE_OPTION_KEYS)):
                 table.add_row(f"[bold cyan]{group}[/bold cyan]", "", "")
                 for key in keys:
                     cur = self._options.get(key, defaults.get(key, ""))
@@ -4482,9 +4926,9 @@ class InteractiveShell:
                           "options clear  reset connection[/dim]")
             return
 
-        # Concise: only explicitly-set connection keys.
+        # Concise: only explicitly-set connection keys (on-prem then Azure).
         rows = [(k, self._mask_option(k, self._options.get(k)))
-                for k in _CORE_OPTION_KEYS
+                for k in _CORE_OPTION_KEYS + _AZURE_OPTION_KEYS
                 if self._option_is_set(k)]
         if not rows:
             console.print("[dim]No options set — all at defaults.  "
@@ -4496,7 +4940,8 @@ class InteractiveShell:
         for k, v in rows:
             table.add_row(k, str(v))
         console.print(table)
-        hidden = sum(1 for k in _CORE_OPTION_KEYS + _TRANSPORT_OPTION_KEYS
+        hidden = sum(1 for k in (_CORE_OPTION_KEYS + _TRANSPORT_OPTION_KEYS
+                                 + _AZURE_OPTION_KEYS)
                      if not self._option_is_set(k))
         console.print(f"[dim]  {hidden} more at defaults · 'options all' to show them · "
                       "'options --help' for every settable key[/dim]")
@@ -4517,7 +4962,8 @@ class InteractiveShell:
             # than becoming empty (which would fall back to a SIMPLE bind).
             # dc_fqdn is derived from dc+domain, so it clears too.
             defaults = self._options_defaults()
-            conn_keys = list(_CORE_OPTION_KEYS) + list(_TRANSPORT_OPTION_KEYS) + ["dc_fqdn"]
+            conn_keys = (list(_CORE_OPTION_KEYS) + list(_TRANSPORT_OPTION_KEYS)
+                         + list(_AZURE_OPTION_KEYS) + ["dc_fqdn"])
             cleared = []
             for key in conn_keys:
                 default = defaults.get(key, "")
@@ -4539,11 +4985,26 @@ class InteractiveShell:
                 f"[red]Invalid format: {' '.join(bad)} — use key=value "
                 f"(e.g. dc=10.0.0.1). No changes made.[/red]")
             return
+        # azure_auth is constrained to the sign-in methods — reject a typo up
+        # front so a bad value applies NOTHING (same all-or-nothing contract as
+        # the format check) rather than silently falling through to "choose a
+        # method" at collection time.
+        bad_auth = [a for a in args
+                    if a.partition("=")[0].strip().lower() == "azure_auth"
+                    and a.partition("=")[2].strip()
+                    and a.partition("=")[2].strip().lower() not in _AZURE_AUTH_VALUES]
+        if bad_auth:
+            console.print(
+                f"[red]azure_auth must be one of: "
+                f"{', '.join(_AZURE_AUTH_VALUES)}. No changes made.[/red]")
+            return
 
         for arg in args:
             key, _, value = arg.partition("=")
             key = key.strip().lower()
             value = value.strip()
+            if key == "azure_auth" and value:
+                value = value.lower()
 
             # Empty value = clear the key
             if not value:
@@ -4586,7 +5047,8 @@ class InteractiveShell:
                     console.print(f"[dim]  ({cleared} cleared — "
                                   f"{labels[key]} takes over)[/dim]")
             # ccache is a file path, not a secret — show it; mask the rest.
-            display = "********" if key in ("password", "nthash") else value
+            display = ("********" if key in ("password", "nthash", "azure_secret")
+                       else value)
             console.print(f"[green]{key} = {display}[/green]")
         # Auto-persist options after any change
         self.history.save_options(self._options)

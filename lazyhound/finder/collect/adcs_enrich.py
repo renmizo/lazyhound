@@ -34,8 +34,33 @@ logger = logging.getLogger(__name__)
 EDITF_ATTRIBUTESUBJECTALTNAME2 = 0x00040000
 # IF_ENFORCEENCRYPTICERTREQUEST (CA InterfaceFlags) — encrypted RPC enrollment.
 IF_ENFORCEENCRYPTICERTREQUEST = 0x00000200
+# szOID_NTDS_CA_SECURITY_EXT — the SID security extension. When its OID appears
+# in the CA policy module's DisableExtensionList, the CA strips it from EVERY
+# issued certificate (ESC16): a CA-wide ESC9.
+SECURITY_EXT_OID = "1.3.6.1.4.1.311.25.2"
 
 _CERTSVC_CONFIG = "SYSTEM\\CurrentControlSet\\Services\\CertSvc\\Configuration"
+
+
+def security_ext_disabled(disable_list) -> bool:
+    """True iff the SID security extension OID appears in a DisableExtensionList.
+
+    *disable_list* is the raw ``DisableExtensionList`` registry value: a
+    REG_MULTI_SZ (list/tuple of strings), a single NUL/newline/comma-joined
+    string, or ``None``. Tokens are stripped of whitespace and NULs and
+    compared case-insensitively to :data:`SECURITY_EXT_OID`.
+    """
+    if not disable_list:
+        return False
+    items = disable_list if isinstance(disable_list, (list, tuple)) else [disable_list]
+    target = SECURITY_EXT_OID.lower()
+    for item in items:
+        if item is None:
+            continue
+        for tok in str(item).replace("\n", "\x00").replace(",", "\x00").split("\x00"):
+            if tok.strip().strip("\x00").strip().lower() == target:
+                return True
+    return False
 
 
 def ca_hosts_from_collection(data: dict) -> list[dict[str, str]]:
@@ -99,6 +124,7 @@ def _read_ca_registry(host: str, ca_name: str, username: str, password: str,
         "editf_san2": None,
         "enforce_encrypt_rpc": None,
         "ca_security": None,
+        "security_ext_disabled": None,
     }
     smb_conn = None
     dce = None
@@ -154,6 +180,13 @@ def _read_ca_registry(host: str, ca_name: str, username: str, password: str,
                                      base + "\\PolicyModules\\" + active)["phkResult"]
             editflags = int(_qv(pk, "EditFlags"))
             out["editf_san2"] = bool(editflags & EDITF_ATTRIBUTESUBJECTALTNAME2)
+            # DisableExtensionList (ESC16) — its own try so a missing value
+            # here does not blank out editf_san2 above.
+            try:
+                disable_list = _qv(pk, "DisableExtensionList")
+                out["security_ext_disabled"] = security_ext_disabled(disable_list)
+            except Exception as exc:
+                logger.debug("DisableExtensionList read failed on %s: %s", host, exc)
         except Exception as exc:
             logger.debug("EditFlags read failed on %s: %s", host, exc)
 
@@ -189,6 +222,7 @@ def enrich_ca(ca: dict[str, str], username: str, password: str, domain: str,
         "editf_san2": reg["editf_san2"],
         "enforce_encrypt_rpc": reg["enforce_encrypt_rpc"],
         "ca_security": reg["ca_security"],
+        "security_ext_disabled": reg["security_ext_disabled"],
     }
 
 
@@ -209,7 +243,8 @@ def merge_adcs_into_collection(data: dict, results: dict[str, dict]) -> dict:
         o["adcs"] = block
         enriched += 1
         if any(block.get(f) is not None
-               for f in ("editf_san2", "enforce_encrypt_rpc", "ca_security")):
+               for f in ("editf_san2", "enforce_encrypt_rpc", "ca_security",
+                         "security_ext_disabled")):
             registry_reachable = True
 
     meta = data.setdefault("meta", {})

@@ -277,6 +277,19 @@ def pop_option(tokens: list[str], name: str, default: str = "", *,
     return default
 
 
+def pop_flag_or_value(tokens: list[str], flag: str):
+    """Pop an optional-value flag. Returns None if absent, True if present with
+    no value (bare, or immediately followed by another ``-``/``--`` flag), or
+    the string value when present as ``flag VALUE`` (VALUE not starting '-')."""
+    for i, t in enumerate(tokens):
+        if t == flag:
+            tokens.pop(i)
+            if i < len(tokens) and not tokens[i].startswith("-"):
+                return tokens.pop(i)
+            return True
+    return None
+
+
 def pop_top_skip(tokens: list[str]) -> tuple[int, int]:
     """Extract --top N and --skip M from tokens."""
     top = int(pop_option(tokens, "top", "50"))

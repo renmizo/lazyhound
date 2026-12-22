@@ -33,7 +33,9 @@ _CLASS_TO_RM_ROLE_KIND = {
 }
 # Edges the ingestor re-derives from object properties (not from azurehound
 # relationship entries), so exporting them would duplicate on re-ingest.
-_DERIVED_EDGE_TYPES = {"AZRunsAs", "AZManagedIdentity"}
+_DERIVED_EDGE_TYPES = {"AZRunsAs", "AZManagedIdentity",
+                       "AZGetSecrets", "AZGetKeys", "AZGetCertificates",
+                       "AZExecuteCommand"}
 
 # Edge labels produced by the ingestor's AzureRM parsing.
 _ARM_ROLE_LABELS = {

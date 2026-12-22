@@ -139,6 +139,7 @@ _CATEGORY_ORDER = [
     Category.LOCAL_ACCESS,
     Category.HYBRID_SYNC,
     Category.AZURE_PRIVILEGE,
+    Category.SCCM_ABUSE,
 ]
 
 

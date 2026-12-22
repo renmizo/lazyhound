@@ -7,6 +7,32 @@ from lazyhound.finder.finder_models import CheckCategory, Finding, MitreAttack, 
 from lazyhound.finder.finder_utils import resolve_ip
 
 
+def _collected_dc_registry_values(ctx, value_name: str) -> list[int]:
+    """Known (non-None) `value_name` ints from crawl-collected DC posture.
+
+    A DC is a ``computer`` whose ``relay_posture.dc_registry`` was populated by
+    the crawl. Returns ``[]`` when no posture was collected (→ caller keeps its
+    advisory finding); otherwise the known values let the caller emit a
+    *confirmed* finding (not-enforced) or suppress it (all enforced).
+    """
+    getter = getattr(ctx, "get_computer_posture", None)
+    if getter is None:
+        return []
+    values: list[int] = []
+    for comp in getter() or []:
+        reg = (comp.get("relay_posture") or {}).get("dc_registry")
+        if not reg:
+            continue
+        raw = reg.get(value_name)
+        if raw is None:
+            continue
+        try:
+            values.append(int(raw))
+        except (ValueError, TypeError):
+            continue
+    return values
+
+
 # ── proto_001: LDAP signing requirements ─────────────────────────────────────
 
 
@@ -28,6 +54,38 @@ def check_ldap_signing(ctx) -> list[Finding]:
     # The definitive check requires reading the DC's LDAPServerIntegrity registry value
     # or ms-DS-ReplicationEpoch.  We flag this as needing manual verification.
     dcs = [e.get("dNSHostName") or e.get("sAMAccountName", "?") for e in results]
+
+    # Rider: if the crawl collected DC registry posture, promote this from an
+    # advisory to a confirmed finding (not-enforced → finding; all enforced →
+    # suppress). 0/1 = not enforced, 2 = Required.
+    collected = _collected_dc_registry_values(ctx, "LDAPServerIntegrity")
+    if collected:
+        not_enforced = [v for v in collected if v != 2]
+        if not not_enforced:
+            return []
+        return [Finding(
+            title="LDAP Signing Not Enforced (confirmed)",
+            description=(
+                f"{len(not_enforced)} DC(s) do not require LDAP signing "
+                "(LDAPServerIntegrity != 2, read from the host registry) — NTLM "
+                "can be relayed to LDAP. Set signing to Required on all DCs."
+            ),
+            severity=Severity.HIGH,
+            category=CheckCategory.PROTOCOL_SECURITY,
+            check_id="proto_001",
+            affected_objects=dcs,
+            details={"confirmed": True, "LDAPServerIntegrity": collected},
+            mitre=MitreAttack(
+                "T1557", "Adversary-in-the-Middle", "Credential Access",
+                known_tools=("ntlmrelayx", "Responder"),
+            ),
+            remediation=Remediation(
+                "Set LDAP signing to Required on all DCs",
+                gpo_path="Computer Configuration > Policies > Windows Settings > Security Settings > Local Policies > Security Options > Domain controller: LDAP server signing requirements",
+                reference_url="https://learn.microsoft.com/en-us/windows/security/threat-protection/security-policy-settings/domain-controller-ldap-server-signing-requirements",
+            ),
+        )]
+
     return [Finding(
         title="LDAP Signing Configuration Audit",
         description=(
@@ -213,6 +271,37 @@ def check_ldap_channel_binding(ctx) -> list[Finding]:
     if not dcs:
         return []
     dc_names = [e.get("dNSHostName") or e.get("sAMAccountName", "?") for e in dcs]
+
+    # Rider: confirmed from crawl-collected DC registry posture when present.
+    collected = _collected_dc_registry_values(ctx, "LdapEnforceChannelBinding")
+    if collected:
+        not_enforced = [v for v in collected if v != 2]
+        if not not_enforced:
+            return []
+        return [Finding(
+            title="LDAP Channel Binding Not Enforced (confirmed)",
+            description=(
+                f"{len(not_enforced)} DC(s) do not enforce LDAP channel binding "
+                "(LdapEnforceChannelBinding != 2, read from the host registry) — "
+                "NTLM can be relayed to LDAPS even with signing enabled. Set it "
+                "to 2 (Always) on all DCs."
+            ),
+            severity=Severity.HIGH,
+            category=CheckCategory.PROTOCOL_SECURITY,
+            check_id="proto_005",
+            affected_objects=dc_names,
+            details={"confirmed": True, "LdapEnforceChannelBinding": collected},
+            mitre=MitreAttack(
+                "T1557", "Adversary-in-the-Middle", "Credential Access",
+                known_tools=("ntlmrelayx", "Responder", "krbrelayx"),
+            ),
+            remediation=Remediation(
+                "Set LdapEnforceChannelBinding to 2 (Always) on all DCs",
+                gpo_path="Computer Configuration > Policies > Administrative Templates > System > DC > LDAP Channel Binding Token Requirements",
+                reference_url="https://support.microsoft.com/en-us/topic/kb4520412",
+            ),
+        )]
+
     return [Finding(
         title="LDAP Channel Binding Audit",
         description=(

@@ -20,7 +20,7 @@
 /_____/\__,_/ /___/\__, /_/ /_/\____/\__,_/_/ /_/\__,_/   
                   /____/
   AD & Entra Attack-Path Analysis
-  v0.5.5.2 | MAP: collect → search → analyze   ·   ASSESS: scan → report
+  v0.5.5.3 | MAP: collect → search → analyze   ·   ASSESS: scan → report
 
 Restored 27 options from previous session.
 Type 'help' or '?' for commands · a bare verb (collect · analyze · scan · report · search) shows its subcommands · add 'run' to launch (analyze run) or a subcommand (analyze paths, search info)
@@ -33,7 +33,7 @@ lazyhound> help
 │   analyze       Attack path analysis (graph-based)                                          │
 │                                                                                             │
 │ Assess                                                                                      │
-│   scan          Live security assessment (76 checks)                                        │
+│   scan          Live security assessment (85 checks)                                        │
 │   report        Report generation                                                           │
 │                                                                                             │
 │ General                                                                                     │
@@ -48,7 +48,7 @@ lazyhound> help
 **Active Directory & Entra ID attack-path analysis, security assessment, and reporting — one offline tool, no server or database backend to stand up.**
 
 LazyHound pulls Active Directory and Entra ID (Azure AD) data, maps
-BloodHound-style attack paths across on-prem **and** cloud, runs a 76-check live
+BloodHound-style attack paths across on-prem **and** cloud, runs an 85-check live
 security assessment, lets you interactively explore everything from a single
 REPL, and fuses it all into a report. It speaks BloodHound CE / SharpHound /
 AzureHound formats both ways, so it drops into an existing workflow instead of
@@ -101,7 +101,7 @@ ASSESS  scan → report                  grade the environment, deliver a report
 - **MAP** is the relationship side — raw objects → interactive exploration →
   BloodHound-style attack **paths** to Tier Zero, entirely offline once
   collected.
-- **ASSESS** is the live side — a graded, 76-check security **scan** fused with
+- **ASSESS** is the live side — a graded, 85-check security **scan** fused with
   the path analysis into a single **report**.
 
 Everything for an engagement lives in one project folder (config, databases,
@@ -158,8 +158,8 @@ Things with no attack-graph edge, so `analyze` never surfaces them:
   GPOs (`gpo_004`), login/startup scripts (`gpo_005`).
 - **ADCS** — ESC14, ESC15 (`adcs_010`/`011`) plus long-validity and CRL
   advisories (`adcs_012`/`013`). *(analyze's ADCS covers ESC1–4, 9, 10, 13 from
-  a DCOnly collection, and adds the CA-host ESCs — ESC6, ESC7, ESC8, ESC11 —
-  once the collection is enriched with [`collect adcs`](#collect); only
+  a DCOnly collection, and adds the CA-host ESCs — ESC6, ESC7, ESC8, ESC11,
+  ESC16 — once the collection is enriched with [`collect adcs`](#collect); only
   ESC14/ESC15 and the advisories stay scan-only.)*
 - **Trust hygiene** — orphaned foreign security principals (`trust_002`).
 - **Patch-level CVE advisories** — ZeroLogon (`patch_001`) and Bronze Bit
@@ -171,8 +171,11 @@ Things with no attack-graph edge, so `analyze` never surfaces them:
 
 Graph reasoning that `scan` does not do: **shortest / arbitrary attack paths**
 to Tier Zero, **blast radius** from owned principals, **cross-correlated
-compound risks**, and **Azure/Entra + hybrid-sync** escalation paths (Global-Admin
-roles, app/SP ownership, synced on-prem users holding privileged Entra roles).
+compound risks**, **NTLM coerce-and-relay edges** (`CoerceAndRelayNTLMToSMB`,
+`CoerceAndRelayNTLMToLDAP`/`LDAPS` — drawn only where crawl-collected signing /
+channel-binding posture is known not-enforced), and **Azure/Entra + hybrid-sync**
+escalation paths (Global-Admin roles, app/SP ownership, synced on-prem users
+holding privileged Entra roles).
 
 ### Both find
 
@@ -206,9 +209,38 @@ reversible encryption, DES-only, `DONT_EXPIRE_PASSWORD`, and trust SID filtering
   the opt-in, host-touching step (or chain it inline with **`collect run
   --adcs`**). Degrades gracefully when Remote Registry is off (keeps the ESC8
   result). Marks the collection `DCOnly+ADCS`.
-- **One-shot enrichment** — **`collect run --adcs --network`** runs the DCOnly
-  collection, then automatically chains the ADCS enrichment and/or the full SMB
-  network crawl, leaving a `DCOnly+ADCS+Network` collection in one command.
+- **MSSQL SQLAdmin enumeration** (`collect mssql`) — authenticates to each MSSQL
+  instance discovered from `MSSQLSvc` SPNs (reusing the collection's AD identity
+  over TDS) and enumerates its `sysadmin` logins, drawing the true **`SQLAdmin`**
+  edge (login → host). Opt-in, never part of `collect run all`; chain it inline
+  with **`collect run --mssql`**. Marks the collection `+MSSQL`.
+- **Passive SCCM topology** (`collect sccm`) — reads the AD *System Management*
+  container over LDAP (no active protocols) to find the primary **site server**
+  (tagged **Tier Zero** — owning it deploys code as SYSTEM to every managed
+  client), its management points and sites, and any principal with dangerous
+  **write to the publishing container**. Opt-in; chain it inline with **`collect
+  run --sccm`**. Marks the collection `+SCCM`.
+- **Unified `collect run` grammar** — one command collects AD and/or Azure, as
+  additive positional tokens or `--flags`, into a single collection whose method
+  label is the union of what ran:
+  - `collect run` → `DCOnly` (bare = AD baseline); `collect dconly` is an alias.
+  - `collect run all` → `DCOnly+ADCS+Network` (**all = on-prem only**).
+  - `collect run --azure` / `run azure` → `Azure` (Azure-only).
+  - `collect run hybrid` → `DCOnly+Azure`; `run hybrid --adcs --network` or
+    `run all --azure` → the full `DCOnly+ADCS+Network+Azure`.
+  - Azure is always opt-in (`azure`/`hybrid`/`--azure`); a bare `all` never
+    pulls the cloud or asks for tenant creds. Azure auth is namespaced
+    (`--tenant`, `--device-code` | `--azure-user` | `--client-id`,
+    `--azure-secret`). When AD and Azure are collected together they are folded
+    into one hybrid collection, gated by a **match guardrail** that warns (and,
+    headless, keeps them separate) if the tenant doesn't belong to the AD
+    environment.
+- **Incremental enrichment** — build a collection up step by step against the
+  loaded collection: `collect adcs` (+ADCS), `collect crawl` (+Network),
+  `collect mssql` (+MSSQL), `collect sccm` (+SCCM), `collect azure --tenant
+  <id>` (+Azure, with the match guardrail). The one-shot `collect run all
+  --azure` reaches the same place for the on-prem baseline + cloud in one
+  command (MSSQL and SCCM stay separately opt-in).
 - **Import & export** BloodHound CE (`.zip`) and AzureHound (`.json`); mix
   collected and imported data freely.
 - **Forest and hybrid** collections — multiple AD domains plus an Entra tenant
@@ -280,13 +312,15 @@ reachable — the totals describe different things, not a discrepancy. Use
 clean re-crawl.
 
 ### Analyze — graph-based, BloodHound-style
-**33 built-in checks** build an attack graph and surface paths to Tier Zero:
+**40 built-in checks** build an attack graph and surface paths to Tier Zero:
 
 - **ACL abuse** — `GenericAll`, `WriteDACL`, `WriteOwner`, extended rights,
   `WriteProperty`, and object **ownership** on high-value targets.
-- **ADCS** — certificate-template abuse **ESC1–ESC13**, GoldenCert, WritePKI,
-  plus **Certifried (CVE-2022-26923)**. The CA-host ESCs (**ESC6/ESC7/ESC8/ESC11**)
-  surface after enriching the collection with
+- **ADCS** — certificate-template abuse **ESC1–ESC16**, GoldenCert, WritePKI,
+  **HostsCAService** (own the CA host → domain), the CA-chain structural edges
+  (`EnterpriseCAFor` / `RootCAFor` / `NTAuthStoreFor` / `TrustedForNTAuth` /
+  `IssuedSignedBy`), plus **Certifried (CVE-2022-26923)**. The CA-host ESCs
+  (**ESC6/ESC7/ESC8/ESC11/ESC16**) surface after enriching the collection with
   [`collect adcs`](#collect); the template/directory ESCs come straight
   from a DCOnly `collect run`.
 - **DCSync** replication rights (`GetChanges` + `GetChangesAll`), with
@@ -307,16 +341,41 @@ clean re-crawl.
   SAML** exposure, Entra **Seamless SSO** (`AZUREADSSOACC$`) risk, **inbound
   cross-tenant sync** backdoors, **AU-scoped privileged roles**, and
   **hybrid-sync** paths (a synced on-prem user holding a privileged Entra role).
+- **AzureRM resource plane** — the full **`AZContains` backbone** (management
+  group → management group → subscription → resource group → resource), control
+  edges onto AKS / Automation / Function-Web-Logic Apps / VM Scale Sets /
+  Container Registry (incl. the distinctive **`AZNodeResourceGroup`** AKS path),
+  **Key Vault data-plane** read (`AZGetSecrets` / `AZGetKeys` /
+  `AZGetCertificates`, access-policy **and** RBAC-mode), **`AZExecuteCommand`**
+  (Intune-admin → SYSTEM on managed devices), and the **directory-sync roles**
+  (Hybrid Identity Admin / Directory Synchronization Accounts) as app-credential
+  takeover paths.
 - **Shortest paths**, ad-hoc reachability queries, blast-radius from owned
   principals, and cross-correlated compound risks.
 - **Graphic exports** — SVG / PNG / Mermaid / DOT, styled to read like
   BloodHound.
 
 ### Scan — live security assessment
-**76 checks** across 11 categories: Kerberos, Delegation, Password Policy,
+**85 checks** across 14 categories: Kerberos, Delegation, Password Policy,
 Account Hygiene, Privileged Access, ADCS, GPO, Protocol Security, DNS,
-Infrastructure, and Trust. Graded into findings, collection-aware when a
-collection is loaded, diffable across runs, and exportable.
+Infrastructure, Trust, and the Entra posture categories below. Graded into
+findings, collection-aware when a collection is loaded, diffable across runs,
+and exportable.
+
+**Entra posture checks (collection-backed).** When the loaded collection
+contains Entra objects, `scan run` also reports cloud posture/hygiene —
+**Entra Privilege** (standing/permanent privileged roles, Global Admin count,
+privileged roles held by guests), **Entra Apps** (non-expiring/long-lived
+app & service-principal credentials, service principals without an owner), and
+**Entra Hygiene** (disabled accounts still holding roles, dormant privileged
+accounts). These read the collection (no live Graph call) and complement the
+`analyze` azure paths (which find attack *paths*). They are gated by collection
+contents — an AD-only scan is unaffected — and scope via `--category
+entra_privilege` / `--exclude`. An **Entra-only** environment (no domain
+controller) can `scan run` with no LDAP connection at all; the report header is
+drawn from the tenant. (The dormant-account check needs `signInActivity`, which
+requires `AuditLog.Read.All` and an Entra ID P1/P2 licence; without it that
+check reports as unavailable rather than guessing.)
 
 **Customizable scoring/grading.** The 0–100 risk score and A/B/C/D/F grade are
 tunable per project. Pick a preset (`strict` / `balanced` / `lenient`) and
@@ -369,10 +428,10 @@ unedited (or deleted) template reproduces the original report exactly.
 
 ## What it finds
 
-The complete finding inventory: **33 graph checks** (`analyze`) and **76 live
+The complete finding inventory: **40 graph checks** (`analyze`) and **85 live
 checks** (`scan`).
 
-### Analyze — attack-graph findings (33)
+### Analyze — attack-graph findings (40)
 
 **ACL & ownership**
 - ACL-based privilege escalation — `GenericAll`, `WriteDACL`, `WriteOwner`, extended rights, `WriteProperty`
@@ -380,9 +439,13 @@ checks** (`scan`).
 - Targeted kerberoasting via `WriteSPN`
 
 **ADCS (certificates)**
-- Certificate-template abuse — ESC1–ESC13, GoldenCert, WritePKI
+- Certificate-template abuse — ESC1–ESC16, GoldenCert, WritePKI
 - CA-host ESCs — ESC8 (HTTP web enrollment), ESC6 (EDITF), ESC11 (RPC
-  encryption), ESC7 (CA role-security) — after `collect adcs` enrichment
+  encryption), ESC7 (CA role-security), ESC16 (SID security-extension disabled)
+  — after `collect adcs` enrichment
+- HostsCAService (own the CA host → domain) and the CA-chain structural edges —
+  `EnterpriseCAFor`, `RootCAFor`, `NTAuthStoreFor`, `TrustedForNTAuth`,
+  `IssuedSignedBy`
 - Certifried (CVE-2022-26923) — `dNSHostName` SAN abuse via MachineAccountQuota
 
 **Kerberos & delegation**
@@ -391,21 +454,28 @@ checks** (`scan`).
 - Unconstrained delegation (TGT capture)
 - Constrained delegation (S4U2Proxy / protocol transition)
 - Resource-based constrained delegation (S4U2Self/S4U2Proxy)
+- `AddAllowedToAct` — write to `msDS-AllowedToActOnBehalfOfOtherIdentity` (RBCD setup)
 
 **Replication & credential read**
 - DCSync / replication rights (`GetChanges` + `GetChangesAll`), expanded to member principals
 - LAPS password-read access (`ms-Mcs-AdmPwd`, `ms-LAPS-Password`)
 - gMSA managed-password read (`msDS-ManagedPassword`)
+- sMSA password dump via hosting computer (`DumpSMSAPassword`)
 
 **Group, GPO, OU & config**
 - Nested group-membership paths to DA-equivalent groups
-- GPO abuse (modification rights, linking, inheritance)
+- GPO abuse (modification rights, linking, inheritance) with **application
+  closure** — the computed `GPOAppliesTo` set (OU chain + enforced/block bits +
+  `Apply Group Policy` security filtering), so a controlled GPO reaches the real
+  affected machines (and flags a DC in scope)
 - OU control and AdminSDHolder abuse
 - Dangerous configurations (`PASSWD_NOTREQD`, orphaned `adminCount`, MAQ, reversible/DES, `DONT_EXPIRE`)
 - dMSA takeover / BadSuccessor (Server 2025 delegated-MSA succession)
 
 **Trust, sessions & access**
-- Trust / forest-trust abuse (SID history, SID filtering)
+- Trust / forest-trust abuse (SID history, SID filtering), with **transitive
+  intra-forest closure** and a non-chaining guard so cross-forest paths don't
+  compose through a third forest
 - Session abuse — high-value users with active sessions
 - Local group access — `AdminTo`, `CanRDP`, `ExecuteDCOM`, `CanPSRemote`
 
@@ -413,10 +483,13 @@ checks** (`scan`).
 - Shortest attack paths to high-value targets
 - Blast radius from owned/compromised principals (`--owned`)
 - Cross-correlated compound risks
+- NTLM coerce-and-relay to SMB / LDAP / LDAPS (signing / channel-binding
+  not enforced; posture from `collect crawl`)
 
 **Azure / Entra**
 - Global-Admin-equivalent role holders
 - App/SP ownership abuse (credential-addition takeover)
+- Microsoft Graph app-role escalation (SPs holding tenant-takeover Graph permissions — self-grant Global Admin / add-secret)
 - Managed-identity abuse (resource running as a privileged identity)
 - Dynamic-group privilege abuse (rule-based membership to a privileged role)
 - Conditional Access posture gaps (unenforced policies, exclusions, legacy auth, no tenant-wide MFA)
@@ -425,8 +498,19 @@ checks** (`scan`).
 - Inbound cross-tenant synchronization backdoors
 - Administrative-unit-scoped privileged roles
 - Hybrid-sync paths (synced on-prem user holding a privileged Entra role)
+- Directory-sync roles (Hybrid Identity Admin / Directory Synchronization Accounts) as app-credential takeover paths
+- `AZExecuteCommand` — Intune-admin → SYSTEM code execution on managed devices
 
-### Scan — live security findings (76, across 11 categories)
+**AzureRM resource plane**
+- `AZContains` backbone — management group → management group → subscription → resource group → resource
+- Resource control — AKS (incl. `AZNodeResourceGroup`), Automation, Function/Web/Logic Apps, VM Scale Sets, Container Registry
+- Key Vault data-plane read — `AZGetSecrets`, `AZGetKeys`, `AZGetCertificates` (access-policy and RBAC-mode)
+
+**On-prem services**
+- SQLAdmin — MSSQL `sysadmin` login → host (via `collect mssql`, over TDS)
+- SCCM — primary site server as Tier Zero, and dangerous write to the System Management container (via `collect sccm`)
+
+### Scan — live security findings (85, across 14 categories)
 
 **ADCS (14)** — ESC1 (`adcs_001`), ESC3 (`adcs_002`), ESC8 web enrollment (`adcs_003`), ESC4/5/7 ACL audit (`adcs_004`), ESC2 any-purpose/SubCA (`adcs_005`), ESC6 `EDITF_ATTRIBUTESUBJECTALTNAME2` (`adcs_006`), ESC9 no-security-extension (`adcs_007`), ESC11 unencrypted RPC (`adcs_008`), ESC13 issuance-policy (`adcs_009`), ESC14 weak mappings (`adcs_010`), ESC15 schema-v1 (`adcs_011`), long cert validity (`adcs_012`), CA CRL advisory (`adcs_013`), **CertiGhost CVE-2026-54121 advisory** (`adcs_014`)
 
@@ -449,6 +533,12 @@ checks** (`scan`).
 **DNS (2)** — ADIDNS wildcard records (`infra_005`), ADIDNS zone permissions (`infra_006`)
 
 **Password Policy (2)** — domain password policy (`pwd_001`), fine-grained password policies (`pwd_002`)
+
+**Entra Privilege (3)** — standing/permanent privileged role assignments (`entra_priv_001`), Global Administrator count out of range (`entra_priv_002`), privileged roles held by guests (`entra_priv_003`)
+
+**Entra Apps (3)** — long-lived/non-expiring app & SP credentials (`entra_app_001`), service principals without an owner (`entra_app_002`), service principals holding tenant-takeover Microsoft Graph app-roles (`entra_app_003`)
+
+**Entra Hygiene (2)** — disabled accounts holding privileged roles (`entra_hygiene_001`), dormant privileged accounts (`entra_hygiene_002`)
 
 ## Install
 
@@ -495,7 +585,8 @@ pip install -e '.[reports]'      # optional: PDF + DOCX report formats
 ```
 
 Requires **Python 3.10+**. Core dependencies (Rich, Click, ldap3, impacket,
-dnspython, pycryptodome, Pillow, requests) install automatically either way.
+dnspython, pycryptodome, cryptography, Pillow, requests) install automatically
+either way.
 
 ## Dependencies
 
@@ -513,6 +604,7 @@ Runtime: **Python 3.10+**. The core libraries below install automatically with
 | [impacket](https://pypi.org/project/impacket/) | 0.11 | SMB / Kerberos / LDAP protocol ops (collectors, `crawl`) |
 | [dnspython](https://pypi.org/project/dnspython/) | 2.4 | DNS resolution and ADIDNS checks |
 | [pycryptodome](https://pypi.org/project/pycryptodome/) | 3.19 | Crypto primitives (e.g. GPP `cpassword` decryption) |
+| [cryptography](https://pypi.org/project/cryptography/) | 41.0 | X.509 parsing for ADCS CA-chain edges (`IssuedSignedBy` issuer/subject/AKI/SKI) |
 | [Pillow](https://pypi.org/project/Pillow/) | 10.0 | Image compositing for attack-graph exports (icons, PNG) |
 | [requests](https://pypi.org/project/requests/) | 2.28 | Microsoft Graph HTTP client — live Entra collection |
 
@@ -563,10 +655,17 @@ options password=P@ssw0rd                                   # password
 options nthash=aad3b435b51404eeaad3b435b51404ee:<nt-hash>   # pass-the-hash (bare 32-hex or LM:NT)
 options ccache=/tmp/administrator.ccache                    # Kerberos (see below)
 
-collect run                               # LDAP collection from a DC
+collect run                               # AD (DCOnly) LDAP collection from a DC
 collect run --stealth high                # same data, slow/low-rate LDAP queries (see Stealth pacing)
-collect azure --run --tenant <t> --username <upn>   # live Entra collection (device-code by default)
-collect import ./bloodhound.zip           # or import BloodHound / AzureHound data
+collect run all                           # on-prem everything: DCOnly+ADCS+Network
+collect run hybrid --tenant <t> --device-code   # AD + live Entra/AzureRM in one collection (hybrid)
+collect run --azure --tenant <t> --device-code  # Azure-only collection
+#   Graph perms: Directory.Read.All, Application.Read.All, Device.Read.All, RoleManagement.Read.Directory, Policy.Read.All
+#   AzureRM (subscriptions/VMs/Key Vaults + RBAC): needs Azure RBAC Reader on the subscriptions — skipped with a notice if absent
+collect azure --tenant <t> --device-code  # add Entra to the loaded collection (incremental hybrid)
+collect mssql                             # enumerate MSSQL sysadmins via TDS → SQLAdmin edges (+MSSQL)
+collect sccm                              # passive SCCM topology via LDAP → site-server Tier Zero (+SCCM)
+collect import ./bloodhound.zip           # or import BloodHound / AzureHound data (auto-detected)
 
 analyze run                               # build the attack graph
 analyze shortest --from bob               # shortest paths to Tier Zero
@@ -578,7 +677,7 @@ search info administrator                 # inspect an object
 search who-can WriteDacl "domain admins"  # who holds a right on a target
 search custom name=svc*                   # open attribute search
 
-scan run                                  # live security assessment (76 checks)
+scan run                                  # live security assessment (85 checks)
 report run                                # analyze report — red/blue attack paths (MITRE ATT&CK)
 report run --type scan --format pdf       # the scan findings as a PDF
 ```
@@ -693,7 +792,7 @@ untouched — `exec`/`-e` is simply a second front door into the same engine.
 | Command | What it does |
 |---------|--------------|
 | `collect` | Collect AD (LDAP) & Entra (Graph), or import/export BloodHound & AzureHound |
-| `scan` | Live security assessment (76 checks) |
+| `scan` | Live security assessment (85 checks) |
 | `search` | Explore collected AD & Entra data |
 | `analyze` | Graph-based attack-path analysis |
 | `report` | Report generation |
@@ -706,8 +805,10 @@ untouched — `exec`/`-e` is simply a second front door into the same engine.
 |---------|--------------|
 | `run` | LDAP collection from a DC (`--stealth low\|medium\|high` — see [Stealth pacing](#stealth-pacing-collect-run)) |
 | `crawl` | Session + local-group enumeration via SMB |
-| `adcs` | CA-host ADCS enrichment (ESC6/7/8/11) of the loaded collection |
-| `azure` | Live Entra collection via Graph, or import AzureHound JSON |
+| `adcs` | CA-host ADCS enrichment (ESC6/7/8/11/16) of the loaded collection |
+| `mssql` | MSSQL `sysadmin` enumeration via TDS → `SQLAdmin` edges (adds `+MSSQL`) |
+| `sccm` | Passive SCCM topology via LDAP — site-server Tier Zero + container-write findings (adds `+SCCM`) |
+| `azure` | Live Entra + AzureRM collection via Graph/ARM, or import AzureHound JSON |
 | `import` / `export` | BloodHound `.zip` / AzureHound `.json` / raw |
 | `load` / `unload` / `list` / `delete` | Manage stored collections |
 | `stats` | Quick collection summary |
@@ -797,13 +898,19 @@ LazyHound reads and writes the formats teams already use:
 - After collection or import, **analysis, search, path-finding, and reporting
   are fully offline** — no outbound calls, nothing leaves the host.
 - Live network activity is confined to the explicit collectors: LDAP (`collect
-  run`), SMB (`collect crawl`), Microsoft Graph (`collect azure --run`), and the
-  live `scan`. Nothing else touches the network.
-- **`collect run` is strictly DCOnly** — it talks only to the DC over LDAP.
-  Host-touching is opt-in: `collect crawl` (SMB to member hosts) and
-  `collect adcs` (HTTP + remote registry to the **CA host** only). The
-  collection's method label records exactly what was touched
-  (`DCOnly` / `DCOnly+ADCS` / `DCOnly+Network` / `DCOnly+ADCS+Network`).
+  run`, `collect sccm`), SMB (`collect crawl`), TDS (`collect mssql`), Microsoft
+  Graph / ARM (`collect run --azure`, `collect run hybrid`, or `collect azure`),
+  and the live `scan`. Nothing else touches the network.
+- **A bare `collect run` is strictly DCOnly** — it talks only to the DC over
+  LDAP, and never reaches the cloud. Everything beyond is opt-in: `--adcs`
+  (HTTP + remote registry to the **CA host** only), `--network`/`collect crawl`
+  (SMB to member hosts), `--mssql`/`collect mssql` (TDS to SQL hosts),
+  `--sccm`/`collect sccm` (LDAP, System Management container), and
+  `--azure`/`hybrid`/`collect azure` (Microsoft Graph / ARM). `collect run all`
+  stays on-prem and does **not** include MSSQL or SCCM (both are separately
+  opt-in). The collection's method label records exactly what was touched
+  (`DCOnly`, `DCOnly+ADCS`, `DCOnly+Network`, `DCOnly+ADCS+Network`, `+MSSQL`,
+  `+SCCM`, `Azure`, and the `+Azure` hybrids).
 - The LDAP collector paces its queries; the scanner honors include/exclude and
   category filters so you can keep runs targeted and quiet.
 - All engagement data stays inside the project folder you `init`.

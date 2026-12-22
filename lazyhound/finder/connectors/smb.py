@@ -121,6 +121,78 @@ class HostEnumResult:
     sessions: list[SessionInfo] = field(default_factory=list)
     local_group_members: list[LocalGroupMember] = field(default_factory=list)
     error: str | None = None
+    # Relay posture (None = not read / unknown)
+    smb_signing_required: bool | None = None
+    webclient_running: bool | None = None
+    dc_registry: dict | None = None
+
+
+def probe_host_posture(
+    host: str,
+    username: str,
+    password: str,
+    domain: str,
+    nthash: str = "",
+    ccache: str = "",
+    timeout: int = CONNECT_TIMEOUT,
+) -> tuple[bool | None, bool | None]:
+    """Return ``(smb_signing_required, webclient_running)`` for a host.
+
+    Each element is ``None`` when it could not be determined. SMB signing is
+    the target's negotiated REQUIRE flag; WebClient is inferred by opening the
+    ``\\DAV RPC SERVICE`` named pipe on IPC$ (open ⇒ running, clean
+    name-not-found ⇒ not running, any other error ⇒ unknown).
+    """
+    from impacket.smbconnection import SMBConnection, SessionError
+    from impacket import nt_errors
+
+    resolved = resolve_ip(host, logger)
+    smb_conn = None
+    signing: bool | None = None
+    webclient: bool | None = None
+    try:
+        smb_conn = SMBConnection(host, resolved, sess_port=SMB_PORT, timeout=timeout)
+        if ccache:
+            os.environ["KRB5CCNAME"] = ccache
+            smb_conn.kerberosLogin(username, "", domain, "", "", "", useCache=True)
+        elif nthash:
+            lmhash, nt = _split_nt_hash(nthash)
+            smb_conn.login(username, "", domain, lmhash, nt)
+        else:
+            smb_conn.login(username, password, domain)
+
+        try:
+            signing = bool(smb_conn.isSigningRequired())
+        except Exception as exc:
+            logger.debug("isSigningRequired failed on %s: %s", host, exc)
+
+        try:
+            tid = smb_conn.connectTree("IPC$")
+            fid = smb_conn.openFile(tid, r"\DAV RPC SERVICE")
+            webclient = True
+            try:
+                smb_conn.closeFile(tid, fid)
+            except Exception:
+                pass
+        except SessionError as exc:
+            code = exc.getErrorCode()
+            if code in (nt_errors.STATUS_OBJECT_NAME_NOT_FOUND,
+                        nt_errors.STATUS_OBJECT_PATH_NOT_FOUND,
+                        nt_errors.STATUS_NO_SUCH_FILE):
+                webclient = False
+            else:
+                logger.debug("WebClient probe inconclusive on %s: 0x%x", host, code)
+        except Exception as exc:
+            logger.debug("WebClient probe failed on %s: %s", host, exc)
+    except Exception as exc:
+        logger.debug("Posture probe connect failed on %s: %s", host, exc)
+    finally:
+        try:
+            if smb_conn:
+                smb_conn.close()
+        except Exception:
+            pass
+    return signing, webclient
 
 
 def is_port_open(host: str, port: int = SMB_PORT,
@@ -544,6 +616,74 @@ def enumerate_local_groups(
     return members
 
 
+def read_dc_ldap_posture(
+    host: str,
+    username: str,
+    password: str,
+    domain: str,
+    nthash: str = "",
+    ccache: str = "",
+    timeout: int = CONNECT_TIMEOUT,
+) -> dict:
+    """Read a DC's LDAP signing + channel-binding posture from the registry.
+
+    Returns ``{"LDAPServerIntegrity": int|None, "LdapEnforceChannelBinding":
+    int|None}`` under ``NTDS\\Parameters``. Each value is ``None`` when it
+    cannot be read; a non-DC host simply fails every read and returns all
+    ``None``. Mirrors ``adcs_enrich._read_ca_registry``.
+    """
+    from impacket.smbconnection import SMBConnection
+    from impacket.dcerpc.v5 import transport, rrp
+
+    out: dict = {"LDAPServerIntegrity": None, "LdapEnforceChannelBinding": None}
+    ntds = r"SYSTEM\CurrentControlSet\Services\NTDS\Parameters"
+    resolved = resolve_ip(host, logger)
+    smb_conn = None
+    dce = None
+    try:
+        smb_conn = SMBConnection(host, resolved, sess_port=SMB_PORT, timeout=timeout)
+        if ccache:
+            os.environ["KRB5CCNAME"] = ccache
+            smb_conn.kerberosLogin(username, "", domain, "", "", "", useCache=True)
+        elif nthash:
+            lmhash, nt = _split_nt_hash(nthash)
+            smb_conn.login(username, "", domain, lmhash, nt)
+        else:
+            smb_conn.login(username, password, domain)
+
+        rpctransport = transport.SMBTransport(host, SMB_PORT, r"\winreg",
+                                              smb_connection=smb_conn)
+        dce = rpctransport.get_dce_rpc()
+        dce.connect()
+        dce.bind(rrp.MSRPC_UUID_RRP)
+        hklm = rrp.hOpenLocalMachine(dce)["phKey"]
+        pk = rrp.hBaseRegOpenKey(dce, hklm, ntds)["phkResult"]
+
+        def _qv(name):
+            _dtype, data = rrp.hBaseRegQueryValue(dce, pk, name)
+            return int(data)
+
+        for value_name in ("LDAPServerIntegrity", "LdapEnforceChannelBinding"):
+            try:
+                out[value_name] = _qv(value_name)
+            except Exception as exc:
+                logger.debug("%s read failed on %s: %s", value_name, host, exc)
+    except Exception as exc:
+        logger.debug("DC LDAP posture read failed on %s: %s", host, exc)
+    finally:
+        try:
+            if dce:
+                dce.disconnect()
+        except Exception:
+            pass
+        try:
+            if smb_conn:
+                smb_conn.close()
+        except Exception:
+            pass
+    return out
+
+
 def enumerate_host(
     host: str,
     username: str,
@@ -568,6 +708,19 @@ def enumerate_host(
         return result
 
     result.reachable = True
+
+    # Relay posture: SMB signing + WebClient (all hosts), and LDAP
+    # signing/CBT (only DCs succeed; others degrade to all-None).
+    try:
+        result.smb_signing_required, result.webclient_running = probe_host_posture(
+            addr, username, password, domain, nthash, ccache, timeout)
+    except Exception as exc:
+        logger.debug("Posture probe failed on %s: %s", host, exc)
+    try:
+        result.dc_registry = read_dc_ldap_posture(
+            addr, username, password, domain, nthash, ccache, timeout)
+    except Exception as exc:
+        logger.debug("DC posture read failed on %s: %s", host, exc)
 
     if collect_sessions:
         try:

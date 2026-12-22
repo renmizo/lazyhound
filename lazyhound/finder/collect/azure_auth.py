@@ -106,6 +106,31 @@ def acquire_token_password(
     return _extract_token(resp)
 
 
+def acquire_token_by_refresh(
+    tenant_id: str,
+    refresh_token: str,
+    client_id: str = PUBLIC_CLIENT_ID,
+    scope: str = GRAPH_SCOPE,
+    *,
+    session=None,
+) -> str:
+    """Redeem a refresh token for an access token in a (possibly different)
+    resource scope. Lets a device-code sign-in that requested ``offline_access``
+    yield an ARM token silently, without a second interactive prompt."""
+    sess = session or requests
+    resp = sess.post(
+        token_endpoint(tenant_id),
+        data={
+            "grant_type": "refresh_token",
+            "client_id": client_id,
+            "refresh_token": refresh_token,
+            "scope": scope,
+        },
+        timeout=_TIMEOUT,
+    )
+    return _extract_token(resp)
+
+
 _DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 
 
@@ -117,12 +142,19 @@ def acquire_token_device_code(
     session=None,
     on_prompt=None,
     sleep=time.sleep,
-) -> str:
+    return_refresh: bool = False,
+):
     """Device-code auth (MFA-friendly). Posts the device request, hands the
-    user-facing message to on_prompt, then polls for the token."""
+    user-facing message to on_prompt, then polls for the token.
+
+    Returns the access token (str). When ``return_refresh`` is True, requests
+    ``offline_access`` and returns ``(access_token, refresh_token | None)`` so
+    the caller can redeem a second-resource (ARM) token via
+    ``acquire_token_by_refresh`` without prompting again."""
     sess = session or requests
+    req_scope = f"{scope} offline_access" if return_refresh else scope
     resp = sess.post(device_code_endpoint(tenant_id),
-                     data={"client_id": client_id, "scope": scope},
+                     data={"client_id": client_id, "scope": req_scope},
                      timeout=_TIMEOUT)
     try:
         d = resp.json()
@@ -149,6 +181,8 @@ def acquire_token_device_code(
         except Exception:  # pragma: no cover - defensive
             b = {}
         if poll.status_code == 200 and b.get("access_token"):
+            if return_refresh:
+                return b["access_token"], b.get("refresh_token")
             return b["access_token"]
         err = b.get("error", "")
         if err == "authorization_pending":

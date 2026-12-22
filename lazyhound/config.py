@@ -25,6 +25,11 @@ _DEFAULTS: dict[str, Any] = {
         "timeout": 30,
         "use_start_tls": True,
         "nameserver": "",
+        "azure_tenant": "",
+        "azure_client_id": "",
+        "azure_username": "",
+        "azure_secret": "",
+        "azure_auth": "",
     },
     "paths": {
         "base_dir": ".",

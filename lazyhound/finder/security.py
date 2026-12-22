@@ -105,6 +105,8 @@ GUID_SELF_MEMBERSHIP = "bf9679c0-0de6-11d0-a285-00aa003049e2"
 # GPO / OU property GUIDs
 GUID_GPLINK = "f30e3bbe-9ff0-11d1-b603-0000f80367c1"
 GUID_GPOPTIONS = "f30e3bbf-9ff0-11d1-b603-0000f80367c1"
+# Apply Group Policy extended right (GPO security filtering)
+GUID_APPLY_GROUP_POLICY = "edacfd8f-ffb3-11d1-b41d-00a0c968f939"
 
 # Property-set GUIDs
 GUID_ACCOUNT_RESTRICTIONS = "4c164200-20c0-11d0-a768-00aa006e0529"

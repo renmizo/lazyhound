@@ -48,7 +48,7 @@ _EXTENDED_RIGHTS: dict[str, str] = {
 _PROPERTY_GUIDS: dict[str, str] = {
     "bf9679c0-0de6-11d0-a285-00aa003049e2": "WriteMember",
     "f3a64788-5306-11d1-a9c5-0000f80367c1": "WriteSPN",
-    "3f78c3e5-f79a-46bd-a0b8-9d18116ddc79": "WriteAllowedToAct",
+    "3f78c3e5-f79a-46bd-a0b8-9d18116ddc79": "AddAllowedToAct",
     "5b47d60f-6090-40b2-9f37-2a4de88f3063": "WriteKeyCredentialLink",
     "f30e3bbe-9ff0-11d1-b603-0000f80367c1": "WriteGPLink",
 }
@@ -440,6 +440,11 @@ def _convert_domain(
             "TrustType": _bh_trust_type(trust_type),
             "IsTransitive": not bool(attrs & 0x01),  # NON_TRANSITIVE bit
             "SidFilteringEnabled": bool(attrs & 0x04),
+            "TGTDelegationEnabled": not bool(attrs & 0x0200),
+            # Emit the raw bitmask so a LazyHound -> BH -> LazyHound round-trip
+            # preserves WITHIN_FOREST / NO_TGT_DELEGATION (the boolean fields
+            # above are lossy for the analyzer's trust-abuse edges).
+            "TrustAttributes": attrs,
         })
 
     bh_aces = _convert_aces(obj.get("dacl", []), {})
@@ -819,6 +824,9 @@ _BH_RIGHT_TO_ACE: dict[str, tuple[int, str | None]] = {
     "WriteSPN": (_DS_WRITE_PROPERTY, "f3a64788-5306-11d1-a9c5-0000f80367c1"),
     "WriteAllowedToAct": (_DS_WRITE_PROPERTY, "3f78c3e5-f79a-46bd-a0b8-9d18116ddc79"),
     "WriteKeyCredentialLink": (_DS_WRITE_PROPERTY, "5b47d60f-6090-40b2-9f37-2a4de88f3063"),
+    "WriteAccountRestrictions": (_DS_WRITE_PROPERTY, "4c164200-20c0-11d0-a768-00aa006e0529"),
+    "AddAllowedToAct": (_DS_WRITE_PROPERTY, "3f78c3e5-f79a-46bd-a0b8-9d18116ddc79"),
+    "SyncLAPSPassword": (_DS_CONTROL_ACCESS, "ab6a8f8f-7c09-4ef3-a08e-ac8ee3f8a986"),
     "WriteGPLink": (_DS_WRITE_PROPERTY, "f30e3bbe-9ff0-11d1-b603-0000f80367c1"),
     "ReadLAPSPassword": (_DS_CONTROL_ACCESS, "e6075277-72a6-4559-9571-a1a086a898a3"),
     "ReadGMSAPassword": (_DS_CONTROL_ACCESS, "0e78295a-c6d0-4b74-b6f2-52c7563aaca4"),
@@ -940,6 +948,40 @@ def _import_group(bh_obj: dict[str, Any], domain: str) -> dict[str, Any]:
     }
 
 
+def _import_hosted_smsa_sids(bh_obj: dict[str, Any]) -> list[str]:
+    """Extract hosted-sMSA SIDs from a BloodHound computer node (defensive).
+
+    BloodHound's exact key for the host->sMSA relationship is unverified here, so
+    read either candidate (``DumpSMSAPassword`` / ``HostsServiceAccount``), case-
+    insensitively, as an array of ``{ObjectIdentifier}``. Absence yields [].
+    """
+    lut = {k.lower(): v for k, v in bh_obj.items()}
+    sids: list[str] = []
+    for key in ("dumpsmsapassword", "hostsserviceaccount"):
+        for entry in _ensure_list(lut.get(key)):
+            oid = entry.get("ObjectIdentifier") if isinstance(entry, dict) else entry
+            if oid and oid not in sids:
+                sids.append(oid)
+    return sids
+
+
+def _import_smsa(bh_obj: dict[str, Any], domain: str) -> dict[str, Any]:
+    """Convert a BloodHound CE standalone Managed Service Account to LazyHound."""
+    props = bh_obj.get("Properties", {})
+    oid = bh_obj.get("ObjectIdentifier", "")
+    name = (props.get("name") or props.get("samaccountname") or oid or "").split("@")[0]
+    return {
+        "dn": props.get("distinguishedname", ""),
+        "name": name,
+        "object_sid": oid,
+        "object_class": "smsa",
+        "owner_sid": "",
+        "properties": {"domainsid": props.get("domainsid", ""),
+                       "description": props.get("description", "")},
+        "dacl": _import_aces(bh_obj.get("Aces", [])),
+    }
+
+
 def _import_computer(bh_obj: dict[str, Any], domain: str) -> dict[str, Any]:
     """Convert a BloodHound CE computer back to LazyHound format."""
     props = bh_obj.get("Properties", {})
@@ -956,6 +998,7 @@ def _import_computer(bh_obj: dict[str, Any], domain: str) -> dict[str, Any]:
         for a in bh_obj.get("AllowedToAct", [])
         if a.get("ObjectIdentifier")
     ]
+    hosted_smsa_sids = _import_hosted_smsa_sids(bh_obj)
 
     return {
         "dn": props.get("distinguishedname", ""),
@@ -970,6 +1013,7 @@ def _import_computer(bh_obj: dict[str, Any], domain: str) -> dict[str, Any]:
             "servicePrincipalName": props.get("serviceprincipalnames", []),
             "msDS-AllowedToDelegateTo": props.get("allowedtodelegate", []),
             "msDS-AllowedToActOnBehalfOfOtherIdentity": allowed_to_act,
+            "hosted_smsa_sids": hosted_smsa_sids,
             "sIDHistory": props.get("sidhistory", []),
             "pwdLastSet": _bh_epoch_to_iso(props.get("pwdlastset")),
             "lastLogonTimestamp": _bh_epoch_to_iso(
@@ -1102,7 +1146,75 @@ def _import_enterpriseca(bh_obj: dict[str, Any], domain: str) -> dict[str, Any]:
             "flags": flags,
             "dNSHostName": p.get("dnshostname", ""),
             "caName": p.get("caname", ""),
+            **_adcs_cert_props(p),
         },
+        "dacl": _import_aces(bh_obj.get("Aces", [])),
+    }
+
+
+def _adcs_cert_props(p: dict[str, Any]) -> dict[str, Any]:
+    """Thumbprint block for a CA node from SharpHound properties (defensive).
+
+    Reads ``certthumbprint`` (+ ``certchain`` [0]=self [1]=issuer) and lowercases
+    every value. Absent keys degrade to empty lists (no edge, never a crash).
+    """
+    def _low(v):
+        return str(v).lower() if v else None
+
+    thumb = _low(p.get("certthumbprint"))
+    cert_thumbprints = [thumb] if thumb else []
+    chain = [str(c).lower() for c in (p.get("certchain") or []) if c]
+    signed_by = [c for c in chain[1:2]] if len(chain) > 1 else []
+    return {
+        "cert_thumbprints": cert_thumbprints,
+        "signed_by_thumbprints": signed_by,
+    }
+
+
+def _import_rootca(bh_obj: dict[str, Any], domain: str) -> dict[str, Any]:
+    """Convert a BloodHound CE RootCA to LazyHound format."""
+    p = bh_obj.get("Properties", {})
+    props = {"domainsid": p.get("domainsid", "")}
+    props.update(_adcs_cert_props(p))
+    return {
+        "dn": p.get("distinguishedname", ""),
+        "name": (p.get("name", "") or "").split("@")[0],
+        "object_sid": bh_obj.get("ObjectIdentifier", ""),
+        "object_class": "rootca",
+        "owner_sid": "",
+        "properties": props,
+        "dacl": _import_aces(bh_obj.get("Aces", [])),
+    }
+
+
+def _import_aiaca(bh_obj: dict[str, Any], domain: str) -> dict[str, Any]:
+    """Convert a BloodHound CE AIACA to LazyHound format."""
+    p = bh_obj.get("Properties", {})
+    props = {"domainsid": p.get("domainsid", "")}
+    props.update(_adcs_cert_props(p))
+    return {
+        "dn": p.get("distinguishedname", ""),
+        "name": (p.get("name", "") or "").split("@")[0],
+        "object_sid": bh_obj.get("ObjectIdentifier", ""),
+        "object_class": "aiaca",
+        "owner_sid": "",
+        "properties": props,
+        "dacl": _import_aces(bh_obj.get("Aces", [])),
+    }
+
+
+def _import_ntauthstore(bh_obj: dict[str, Any], domain: str) -> dict[str, Any]:
+    """Convert a BloodHound CE NTAuthStore to LazyHound format."""
+    p = bh_obj.get("Properties", {})
+    trusted = [str(t).lower() for t in (p.get("certthumbprints") or []) if t]
+    return {
+        "dn": p.get("distinguishedname", ""),
+        "name": (p.get("name", "") or "").split("@")[0],
+        "object_sid": bh_obj.get("ObjectIdentifier", ""),
+        "object_class": "ntauthstore",
+        "owner_sid": "",
+        "properties": {"domainsid": p.get("domainsid", ""),
+                       "trusted_thumbprints": trusted},
         "dacl": _import_aces(bh_obj.get("Aces", [])),
     }
 
@@ -1137,11 +1249,28 @@ def _import_trusts(bh_domain: dict[str, Any], domain: str) -> list[dict[str, Any
         type_map = {"WINDOWS_NON_ACTIVE_DIRECTORY": 1, "WINDOWS_ACTIVE_DIRECTORY": 2, "MIT": 3}
         trust_type = type_map.get(type_str, 2)
 
-        attrs = 0
-        if not t.get("IsTransitive", True):
-            attrs |= 0x01  # NON_TRANSITIVE
-        if t.get("SidFilteringEnabled", False):
-            attrs |= 0x04
+        # Prefer the raw trustAttributes bitmask when SharpHound/BH emits it:
+        # it carries WITHIN_FOREST (0x20) and NO_TGT_DELEGATION (0x0200), which
+        # the analyzer's trust-abuse edges gate on. Reconstructing from the two
+        # legacy booleans alone drops those bits and fabricates SpoofSIDHistory
+        # / AbuseTGTDelegation edges on intra-forest and hardened trusts.
+        raw_attrs = t.get("TrustAttributes")
+        if raw_attrs is not None:
+            try:
+                attrs = int(raw_attrs)
+            except (ValueError, TypeError):
+                raw_attrs = None
+        if raw_attrs is None:
+            attrs = 0
+            if not t.get("IsTransitive", True):
+                attrs |= 0x01  # NON_TRANSITIVE
+            if t.get("SidFilteringEnabled", False):
+                attrs |= 0x04  # FILTER_SIDS
+            # Only assert TGT delegation (which draws AbuseTGTDelegation) when BH
+            # explicitly says so; otherwise set NO_TGT_DELEGATION so we never
+            # fabricate that abuse edge on under-specified imported data.
+            if not t.get("TGTDelegationEnabled", False):
+                attrs |= 0x0200  # CROSS_ORGANIZATION_NO_TGT_DELEGATION
 
         trust_objs.append({
             "dn": "",
@@ -1271,7 +1400,9 @@ def import_bloodhound(
                     if not data_type:
                         # Try to infer from filename
                         lower = name.lower()
-                        for t in ("users", "groups", "computers", "domains", "ous", "gpos"):
+                        for t in ("users", "groups", "computers", "domains", "ous",
+                                  "gpos", "certtemplates", "enterprisecas", "rootcas",
+                                  "aiacas", "ntauthstores", "smsas"):
                             if t in lower:
                                 data_type = t
                                 break
@@ -1355,6 +1486,10 @@ def import_bloodhound(
         "gpos": _import_gpo,
         "certtemplates": _import_certtemplate,
         "enterprisecas": _import_enterpriseca,
+        "rootcas": _import_rootca,
+        "aiacas": _import_aiaca,
+        "ntauthstores": _import_ntauthstore,
+        "smsas": _import_smsa,
     }
 
     for data_type, items in bh_data.items():

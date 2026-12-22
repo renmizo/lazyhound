@@ -66,6 +66,7 @@ from ..tier_zero import (
     TIER_ZERO_RIDS,
     TIER_ZERO_SIDS,
     is_tier_zero_object,
+    is_tier_zero_sid,
 )
 
 # ---------------------------------------------------------------------------
@@ -171,21 +172,51 @@ EDGE_WEIGHTS: dict[str, float] = {
     "ADCSESC2": 2.0,
     "ADCSESC3": 2.0,
     "ADCSESC4": 2.0,
+    "ADCSESC11": 2.0,
+    "ADCSESC16": 2.0,
     "ADCSESC7": 2.0,
     "ADCSGoldenCert": 2.0,
+    "HostsCAService": 1.0,
+    "RootCAFor": 1.0,
+    "NTAuthStoreFor": 1.0,
+    "TrustedForNTAuth": 1.0,
+    "EnterpriseCAFor": 1.0,
+    "IssuedSignedBy": 1.0,
     "CoerceToTGT": 3.0,
+    "CoerceAndRelayNTLMToLDAP": 2.0,
+    "CoerceAndRelayNTLMToLDAPS": 2.0,
+    "CoerceAndRelayNTLMToSMB": 2.5,
     "AllowedToDelegate": 3.0,
     "AllowedToDelegate+S4U": 2.5,
     "AllowedToAct": 3.0,
+    "AddAllowedToAct": 3.0,
     "HasSIDHistory": 2.0,
     "HasSession": 4.0,
     "AdminTo": 3.0,
+    "SQLAdmin": 3.0,
     "CanRDP": 4.0,
     "ExecuteDCOM": 4.0,
     "CanPSRemote": 4.0,
     "GPLink": 5.0,
     "Contains": 5.0,
-    "TrustedBy": 3.5,
+    "CanApplyGPO": 2.0,
+    "GPOAppliesTo": 2.0,
+    "DCFor": 1.0,
+    "AZMGAddMember": 2.0,
+    "AZMGAddOwner": 2.0,
+    "OwnsLimitedRights": 3.0,
+    "WriteOwnerLimitedRights": 3.0,
+    "WriteAccountRestrictions": 2.0,
+    "SameForestTrust": 1.0,
+    "CrossForestTrust": 4.0,
+    "SpoofSIDHistory": 2.0,
+    "AbuseTGTDelegation": 2.0,
+    "AZContains": 1.0,
+    "AZGetSecrets": 2.0,
+    "AZGetKeys": 2.0,
+    "AZGetCertificates": 2.0,
+    "AZExecuteCommand": 2.0,
+    "AZNodeResourceGroup": 1.0,
 }
 DEFAULT_EDGE_WEIGHT = 3.0
 
@@ -193,18 +224,13 @@ DEFAULT_EDGE_WEIGHT = 3.0
 def get_edge_weight(label: str) -> float:
     """Return the exploitation difficulty weight for an edge label.
 
-    Handles WriteProperty:* variants and TrustedBy (SID-filtered) variants.
+    Handles WriteProperty:*, ADCS*, SyncedTo* and AZ* label families.
     """
     if label in EDGE_WEIGHTS:
         return EDGE_WEIGHTS[label]
     # WriteProperty:<attr> edges
     if label.startswith("WriteProperty:"):
         return 2.0
-    # TrustedBy variants (with SID-filtered suffix)
-    if label.startswith("TrustedBy"):
-        if "SID-filtered" in label:
-            return 5.0  # Much harder with SID filtering
-        return 3.5
     # Any ADCS ESC edge (ADCSESC6/9/10/13 etc.) — easy with Certipy/Certify
     if label.startswith("ADCS"):
         return 2.0
@@ -255,6 +281,8 @@ class Category(str, Enum):
     HYBRID_SYNC = "Hybrid Sync Risk"
     AZURE_PRIVILEGE = "Azure/Entra Privilege"
     DMSA_ABUSE = "dMSA / BadSuccessor"
+    NTLM_RELAY = "NTLM Relay (Coercion)"
+    SCCM_ABUSE = "SCCM Abuse"
 
     @property
     def slug(self) -> str:
@@ -384,6 +412,7 @@ _CHECK_CATEGORIES: dict[str, str] = {
     "dcsync": "dcsync",
     "laps": "laps",
     "gmsa": "gmsa",
+    "smsa": "gmsa",
     "adcs": "adcs",
     "certifried": "adcs",
     "dmsa": "dmsa",
@@ -396,7 +425,11 @@ _CHECK_CATEGORIES: dict[str, str] = {
     "hybrid-sync": "hybrid",
     "azure-globaladmin": "azure",
     "azure-app-abuse": "azure",
+    "azure-graph-approles": "azure",
     "azure-managed-identity": "azure",
+    "azure-keyvault-dataplane": "azure",
+    "azure-execute-command": "azure",
+    "mssql-sqladmin": "local-access",
     "azure-dynamic-group": "azure",
     "azure-conditional-access": "azure",
     "azure-federation": "azure",
@@ -427,10 +460,13 @@ _CHECK_FINDING_CATEGORY: dict[str, str] = {
     "dcsync": "dcsync",
     "laps": "laps_read",
     "gmsa": "gmsa_read",
+    "smsa": "gmsa_read",
     "adcs": "adcs_abuse",
     "certifried": "adcs_abuse",
     "dmsa": "dmsa_abuse",
     "trust": "trust_abuse",
+    "ntlm-relay": "ntlm_relay",
+    "sccm": "sccm_abuse",
     "sessions": "session_abuse",
     "local-access": "local_access",
     "shortest-path": "shortest_path",
@@ -439,7 +475,11 @@ _CHECK_FINDING_CATEGORY: dict[str, str] = {
     "hybrid-sync": "hybrid_sync",
     "azure-globaladmin": "azure_privilege",
     "azure-app-abuse": "azure_privilege",
+    "azure-graph-approles": "azure_privilege",
     "azure-managed-identity": "azure_privilege",
+    "azure-keyvault-dataplane": "azure_privilege",
+    "azure-execute-command": "azure_privilege",
+    "mssql-sqladmin": "local_access",
     "azure-dynamic-group": "azure_privilege",
     "azure-conditional-access": "azure_privilege",
     "azure-federation": "azure_privilege",
@@ -993,6 +1033,127 @@ def _check_asrep_roastable(
     return findings
 
 
+def _check_ntlm_relay(
+    objects: list[dict],
+    sid_map: dict[str, str],
+    domain: str,
+    local_group_members: list[dict] | None = None,
+) -> list[Finding]:
+    """Coerce-and-relay to SMB / LDAP / LDAPS, from crawl relay_posture.
+
+    Findings are emitted only where the target's signing / channel-binding
+    posture is *known* not-enforced (mirrors ``_add_relay_edges``). LDAP/LDAPS
+    require a WebClient-running DC (Decision B1) and are CRITICAL (domain
+    takeover); SMB relay is HIGH, CRITICAL when the target is Tier 0.
+    """
+    findings: list[Finding] = []
+    domain_sids = [o.get("object_sid") for o in objects
+                   if o.get("object_class") == "domain" and o.get("object_sid")]
+    if not domain_sids:
+        return findings
+
+    def _known_off(v) -> bool:
+        if v is None:
+            return False
+        try:
+            return int(v) != 2
+        except (ValueError, TypeError):
+            return False
+
+    computers = [o for o in objects if o.get("object_class") == "computer"]
+    comp_sids = {(o.get("object_sid") or "").upper() for o in computers
+                 if o.get("object_sid")
+                 and not (_get_uac(o) & UAC.ACCOUNT_DISABLE)}
+    host_to_sid: dict[str, str] = {}
+    for o in computers:
+        sid = o.get("object_sid") or ""
+        if not sid:
+            continue
+        props = o.get("properties", {})
+        for key in (o.get("name"), (o.get("name") or "").rstrip("$"),
+                    props.get("dNSHostName"), o.get("dNSHostName"),
+                    (props.get("sAMAccountName") or "").rstrip("$")):
+            if key:
+                host_to_sid[str(key).lower()] = sid
+
+    # --- SMB relay findings ---
+    admins_on: dict[str, set[str]] = {}
+    for m in local_group_members or []:
+        if m.get("edge_type") != "AdminTo":
+            continue
+        t_sid = host_to_sid.get(str(m.get("target_host", "")).lower())
+        if t_sid:
+            admins_on.setdefault(t_sid.upper(), set()).add(
+                str(m.get("member_sid", "")).upper())
+    for o in computers:
+        rp = o.get("relay_posture") or {}
+        if rp.get("smb_signing_required") is not False:
+            continue
+        t_sid = o.get("object_sid") or ""
+        victims = admins_on.get(t_sid.upper(), set())
+        if not any(v in comp_sids and v != t_sid.upper() for v in victims):
+            continue
+        name = o.get("name", o.get("dn", ""))
+        tier0 = _is_high_value(t_sid)
+        findings.append(Finding(
+            category=Category.NTLM_RELAY,
+            severity=Severity.CRITICAL if tier0 else Severity.HIGH,
+            principal_sid="S-1-5-11",
+            principal_name="Authenticated Users",
+            target_dn=o.get("dn", ""),
+            target_name=name,
+            target_class="computer",
+            description=(
+                f"CoerceAndRelayNTLMToSMB: '{name}' does not require SMB "
+                "signing and a coercible computer is a local admin on it — "
+                "coerce that computer and relay its NTLM to SMB on "
+                f"'{name}' for local-admin access"
+                + (" (Tier-0 target)" if tier0 else "")
+            ),
+            rights=["CoerceAndRelayNTLMToSMB"],
+            details={"relay": "SMB", "target": name},
+        ))
+
+    # --- LDAP / LDAPS relay findings (per domain; B1: WebClient DC) ---
+    dcs_by_domain: dict[str, list[dict]] = {}
+    for o in computers:
+        uac = _get_uac(o)
+        if not (uac & UAC.SERVER_TRUST) or (uac & UAC.ACCOUNT_DISABLE):
+            continue
+        dom = _adcs_domain_sid_for(o.get("object_sid") or "", domain_sids)
+        if dom:
+            dcs_by_domain.setdefault(dom, []).append(o)
+    for dom, dcs in dcs_by_domain.items():
+        if not any((d.get("relay_posture") or {}).get("webclient_running") is True
+                   for d in dcs):
+            continue
+        dname = _resolve_name(dom, sid_map, domain)
+        for value_name, label in (("LDAPServerIntegrity", "LDAP"),
+                                   ("LdapEnforceChannelBinding", "LDAPS")):
+            if any(_known_off(((d.get("relay_posture") or {}).get("dc_registry") or {})
+                              .get(value_name)) for d in dcs):
+                findings.append(Finding(
+                    category=Category.NTLM_RELAY,
+                    severity=Severity.CRITICAL,
+                    principal_sid="S-1-5-11",
+                    principal_name="Authenticated Users",
+                    target_dn="",
+                    target_name=dname,
+                    target_class="domain",
+                    description=(
+                        f"CoerceAndRelayNTLMTo{label}: a WebClient-running DC "
+                        f"can be coerced over HTTP and relayed to {label} on a "
+                        "DC that does not enforce "
+                        + ("signing" if label == "LDAP" else "channel binding")
+                        + " — write RBCD / shadow credential on a DC → domain "
+                        "compromise"
+                    ),
+                    rights=[f"CoerceAndRelayNTLMTo{label}"],
+                    details={"relay": label, "domain": dname},
+                ))
+    return findings
+
+
 def _check_unconstrained_delegation(
     objects: list[dict],
     sid_map: dict[str, str],
@@ -1400,6 +1561,12 @@ def _check_gpo_abuse(
     """Check 10: GPO abuse paths — modification rights, linking rights, and inheritance."""
     findings: list[Finding] = []
 
+    # Application closure: which computers/users each GPO actually applies to
+    # (OU chain + Apply-Group-Policy filtering), and whether a DC is in scope.
+    from .gpo_closure import compute_gpo_closure
+    member_of = _build_group_graph(objects)[0]
+    gpo_scopes = compute_gpo_closure(objects, member_of)
+
     # Parse gPLink on OUs/domain to find which GPOs are linked where
     ou_gpo_links: dict[str, list[str]] = {}  # ou_dn_lower -> [gpo_dn_lower, ...]
     for obj in objects:
@@ -1445,11 +1612,32 @@ def _check_gpo_abuse(
 
             builtin = _is_builtin(trustee_sid)
             trustee_name = _resolve_name(trustee_sid, sid_map, domain)
-            desc_parts = [f"{trustee_name} can modify GPO '{target_name}' ({', '.join(rights)})"]
-            if linked_ous:
-                desc_parts.append(f"GPO linked to {len(linked_ous)} OU(s)")
 
-            severity = Severity.HIGH if linked_ous else Severity.MEDIUM
+            # Real application set: which machines/users this GPO reaches.
+            scope = gpo_scopes.get(target_dn.lower())
+            n_comp = len(scope.affected_computers) if scope else 0
+            n_user = len(scope.affected_users) if scope else 0
+            dc_sids = sorted(scope.dc_sids) if scope else []
+            dc_in_scope = bool(dc_sids)
+
+            desc_parts = [f"{trustee_name} can modify GPO '{target_name}' ({', '.join(rights)})"]
+            if dc_in_scope:
+                dc_names = ", ".join(_resolve_name(s, sid_map, domain) for s in dc_sids)
+                desc_parts.append(
+                    f"applies to {n_comp} computer(s) incl. domain controller(s) "
+                    f"[{dc_names}] and {n_user} user(s) — control = domain compromise")
+            elif n_comp or n_user:
+                desc_parts.append(
+                    f"applies to {n_comp} computer(s) and {n_user} user(s)")
+            if linked_ous:
+                desc_parts.append(f"linked to {len(linked_ous)} OU(s)")
+
+            if dc_in_scope:
+                severity = Severity.CRITICAL
+            elif (n_comp or n_user) or linked_ous:
+                severity = Severity.HIGH
+            else:
+                severity = Severity.MEDIUM
 
             findings.append(Finding(
                 category=Category.GPO_ABUSE,
@@ -1463,7 +1651,15 @@ def _check_gpo_abuse(
                 rights=rights,
                 inherited=inherited,
                 is_builtin=builtin,
-                details={"linked_ous": linked_ous},
+                details={
+                    "linked_ous": linked_ous,
+                    "affected_computers": sorted(scope.affected_computers) if scope else [],
+                    "affected_users": sorted(scope.affected_users) if scope else [],
+                    "dc_in_scope": dc_in_scope,
+                    "filtered": bool(scope.filtered) if scope else False,
+                    "approximations": "block-inheritance (gPOptions) and WMI "
+                                      "filters (gPCWQLFilter) not modelled",
+                },
             ))
 
     # Check for gPLink write rights on OUs (can link arbitrary GPOs)
@@ -1771,7 +1967,11 @@ def _check_laps_read(
             elif mask & (AccessMask.DS_CONTROL_ACCESS | AccessMask.DS_READ_PROPERTY):
                 if object_type in _LAPS_GUIDS:
                     can_read = True
-                    laps_type = GUID_LABELS.get(object_type, "LAPS")
+                    # Windows LAPS encrypted attribute → BloodHound SyncLAPSPassword.
+                    if object_type == GUID_LAPS_ENCRYPTED_PASSWORD:
+                        laps_type = "SyncLAPSPassword"
+                    else:
+                        laps_type = GUID_LABELS.get(object_type, "LAPS")
 
             if can_read:
                 builtin = _is_builtin(trustee_sid)
@@ -1874,6 +2074,55 @@ def _check_gmsa_read(
                     is_builtin=builtin,
                     details={"via": via},
                 ))
+
+    return findings
+
+
+def _check_smsa_dump(
+    objects: list[dict],
+    sid_map: dict[str, str],
+    domain: str,
+) -> list[Finding]:
+    """Check: DumpSMSAPassword — a computer that hosts a standalone MSA can dump
+    its password (SYSTEM on the host -> the sMSA secret).
+
+    Emitted in the GMSA_READ category (the host computer is the principal), so it
+    groups with gMSA reads and auto-feeds cross-correlation via _category_sid_map.
+    """
+    findings: list[Finding] = []
+    dn_to_sid = _smsa_dn_to_sid(objects)
+    smsa_by_sid = {o["object_sid"]: o for o in objects
+                   if o.get("object_class") == "smsa" and o.get("object_sid")}
+
+    for comp in objects:
+        if comp.get("object_class") != "computer":
+            continue
+        comp_sid = comp.get("object_sid")
+        if not comp_sid:
+            continue
+        comp_name = _resolve_name(comp_sid, sid_map, domain) or comp.get("name", comp_sid)
+        for smsa_sid in _hosted_smsa_sids(comp, dn_to_sid):
+            if smsa_sid == comp_sid:
+                continue
+            smsa_obj = smsa_by_sid.get(smsa_sid)
+            smsa_name = ((smsa_obj.get("name") if smsa_obj else None)
+                         or _resolve_name(smsa_sid, sid_map, domain))
+            findings.append(Finding(
+                category=Category.GMSA_READ,
+                severity=Severity.HIGH,
+                principal_sid=comp_sid,
+                principal_name=comp_name,
+                target_dn=(smsa_obj.get("dn", "") if smsa_obj else ""),
+                target_name=smsa_name,
+                target_class="msds-managedserviceaccount",
+                description=(
+                    f"{comp_name} hosts sMSA {smsa_name} and can dump its "
+                    f"password (DumpSMSAPassword)"
+                ),
+                rights=["DumpSMSAPassword"],
+                is_builtin=_is_builtin(comp_sid),
+                details={"via": "msDS-HostServiceAccount"},
+            ))
 
     return findings
 
@@ -2387,6 +2636,42 @@ def _check_adcs(
                             },
                         ))
 
+    # ESC16: CA-wide security extension disabled. When the CA's policy module
+    # lists szOID_NTDS_CA_SECURITY_EXT in DisableExtensionList, the requester
+    # SID is stripped from every issued cert — a CA-wide ESC9. Confirmed only
+    # from --adcs registry enrichment (security_ext_disabled is True).
+    for ca in ca_objects:
+        adcs = ca.get("adcs") or {}
+        if adcs.get("security_ext_disabled") is not True:
+            continue
+        ca_name = ca.get("name", ca.get("dn", ""))
+        desc = (
+            f"ESC16: CA '{ca_name}' disables the SID security extension "
+            "(szOID_NTDS_CA_SECURITY_EXT) for every issued certificate — a "
+            "CA-wide ESC9. Any enrollee of a client-authentication template "
+            "can obtain a certificate that authenticates as another principal."
+        )
+        if strong_binding == 2:
+            desc += (
+                " Domain controllers are in Full enforcement "
+                "(StrongCertificateBindingEnforcement=2), so this is currently "
+                "latent — but any DC reverting to compatibility mode makes it "
+                "immediately exploitable."
+            )
+        findings.append(Finding(
+            category=Category.ADCS_ABUSE,
+            severity=Severity.CRITICAL,
+            principal_sid=ca.get("object_sid", ""),
+            principal_name=ca_name,
+            target_dn=ca.get("dn", ""),
+            target_name=ca_name,
+            target_class="pki",
+            description=desc,
+            rights=["Enroll"],
+            details={"esc_type": "ESC16", "ca": ca_name,
+                     "strong_binding": strong_binding},
+        ))
+
     # ESC13: Issuance policy with OID group link
     # If a template has an issuance policy that links to a group via OID,
     # enrolling gets membership in that group.
@@ -2887,6 +3172,46 @@ def _add_esc8_edges(graph, objects, domain_sids):
         graph[f"{dom}-515"].add((dom, "ADCSESC8"))
 
 
+def _add_adcs_relay_edges(graph, objects, domain_sids):
+    """Add ESC11 / ESC16 edges: Domain Computers (515) -> domain.
+
+    Both are CA-wide / relay primitives whose findings carry a non-actor
+    principal (Authenticated Users for ESC11, the CA object for ESC16), so the
+    generic ``_add_adcs_edges`` skips them. Like ESC8 they belong as a single
+    edge from the Domain Computers group to the domain; computers reach it via
+    their primary-group membership. Both signals come only from the ``--adcs``
+    registry enrichment (``ca["adcs"]``) — a ``None``/missing value is "unread",
+    not "safe", so only the definite condition draws an edge.
+    """
+    if not domain_sids:
+        return
+    # ESC16 is latent when DCs are in full strong-binding enforcement (=2) — the
+    # stripped SID extension can't be exploited while DCs reject weak mappings.
+    # Gate the edge on it exactly as the ESC9 edge is (its finding gates on
+    # strong_binding != 2), so the pathfinder never shows a currently-dead DA
+    # path; the ESC16 finding still reports the latent misconfiguration.
+    strong_binding = 1  # 1 = compatibility (default when unread)
+    for obj in objects:
+        if obj.get("object_class") == "dc_registry":
+            try:
+                strong_binding = int(obj.get("properties", {}).get(
+                    "StrongCertificateBindingEnforcement", 1))
+            except (ValueError, TypeError):
+                strong_binding = 1
+            break
+    for ca in objects:
+        if ca.get("object_class") != "pki":
+            continue
+        adcs = ca.get("adcs") or {}
+        dom = _adcs_domain_sid_for(ca.get("object_sid") or "", domain_sids)
+        if not dom:
+            continue
+        if adcs.get("enforce_encrypt_rpc") is False:  # ESC11: ICPR RPC relayable
+            graph[f"{dom}-515"].add((dom, "ADCSESC11"))
+        if adcs.get("security_ext_disabled") is True and strong_binding != 2:
+            graph[f"{dom}-515"].add((dom, "ADCSESC16"))  # ESC16: CA-wide ESC9
+
+
 def _add_coercion_edges(graph, objects, domain_sids):
     """Add CoerceToTGT edges: non-DC unconstrained-delegation host -> domain.
 
@@ -2909,6 +3234,89 @@ def _add_coercion_edges(graph, objects, domain_sids):
         dom = _adcs_domain_sid_for(sid, domain_sids)
         if sid and dom and sid != dom:
             graph[sid].add((dom, "CoerceToTGT"))
+
+
+def _add_relay_edges(graph, objects, domain_sids, local_group_members):
+    """Add CoerceAndRelayNTLMTo{SMB,LDAP,LDAPS} edges from the coercible set.
+
+    Edges are drawn ONLY where the target's signing/channel-binding posture is
+    *known* not-enforced (from crawl ``relay_posture``); unknown (``None``)
+    draws nothing. Like ``_add_esc8_edges``, edges emanate from the Domain
+    Computers group ``f"{dom}-515"`` (coercion needs no ownership of the
+    victim). LDAP/LDAPS require a WebClient-running **DC** (cross-protocol
+    HTTP→LDAP relay yielding a privileged write), per design Decision B1.
+    """
+    if not domain_sids:
+        return
+
+    def _known_off(v) -> bool:
+        if v is None:
+            return False
+        try:
+            return int(v) != 2
+        except (ValueError, TypeError):
+            return False
+
+    computers = [o for o in objects if o.get("object_class") == "computer"]
+    comp_sids = {(o.get("object_sid") or "").upper() for o in computers
+                 if o.get("object_sid")
+                 and not (_get_uac(o) & UAC.ACCOUNT_DISABLE)}
+
+    # hostname -> computer SID (cover every identity the crawl may have used)
+    host_to_sid: dict[str, str] = {}
+    for o in computers:
+        sid = o.get("object_sid") or ""
+        if not sid:
+            continue
+        props = o.get("properties", {})
+        for key in (o.get("name"), (o.get("name") or "").rstrip("$"),
+                    props.get("dNSHostName"), o.get("dNSHostName"),
+                    (props.get("sAMAccountName") or "").rstrip("$")):
+            if key:
+                host_to_sid[str(key).lower()] = sid
+
+    # --- SMB relay: target with signing off AND a coercible computer admin ---
+    admins_on: dict[str, set[str]] = {}
+    for m in local_group_members or []:
+        if m.get("edge_type") != "AdminTo":
+            continue
+        t_sid = host_to_sid.get(str(m.get("target_host", "")).lower())
+        if t_sid:
+            admins_on.setdefault(t_sid.upper(), set()).add(
+                str(m.get("member_sid", "")).upper())
+    for o in computers:
+        rp = o.get("relay_posture") or {}
+        if rp.get("smb_signing_required") is not False:
+            continue
+        t_sid = o.get("object_sid") or ""
+        victims = admins_on.get(t_sid.upper(), set())
+        if any(v in comp_sids and v != t_sid.upper() for v in victims):
+            dom = _adcs_domain_sid_for(t_sid, domain_sids)
+            if dom:
+                graph[f"{dom}-515"].add((t_sid, "CoerceAndRelayNTLMToSMB"))
+
+    # --- LDAP/LDAPS relay: per domain, a WebClient DC + a signing-off DC ------
+    dcs_by_domain: dict[str, list[dict]] = {}
+    for o in computers:
+        uac = _get_uac(o)
+        if not (uac & UAC.SERVER_TRUST) or (uac & UAC.ACCOUNT_DISABLE):
+            continue
+        dom = _adcs_domain_sid_for(o.get("object_sid") or "", domain_sids)
+        if dom:
+            dcs_by_domain.setdefault(dom, []).append(o)
+    for dom, dcs in dcs_by_domain.items():
+        webclient_dc = any((d.get("relay_posture") or {}).get("webclient_running") is True
+                           for d in dcs)
+        if not webclient_dc:
+            continue
+        ldap_off = any(_known_off(((d.get("relay_posture") or {}).get("dc_registry") or {})
+                                   .get("LDAPServerIntegrity")) for d in dcs)
+        cbt_off = any(_known_off(((d.get("relay_posture") or {}).get("dc_registry") or {})
+                                 .get("LdapEnforceChannelBinding")) for d in dcs)
+        if ldap_off:
+            graph[f"{dom}-515"].add((dom, "CoerceAndRelayNTLMToLDAP"))
+        if cbt_off:
+            graph[f"{dom}-515"].add((dom, "CoerceAndRelayNTLMToLDAPS"))
 
 
 def _add_network_edges(
@@ -2999,6 +3407,23 @@ def _add_network_edges(
                     sid_names[host_sid] = host
 
 
+def _owner_rights_limited(obj: dict) -> bool:
+    """True when the object's DACL has an OWNER RIGHTS (S-1-3-4) ACE that does
+    NOT grant full control. Per the post-2021 model, such an ACE replaces the
+    owner's implicit rights with exactly what it grants, so an owner (or a
+    principal who can set the owner) gets only limited rights — not takeover.
+    No S-1-3-4 ACE → default (full) owner rights → not limited."""
+    found = False
+    for ace in obj.get("dacl", []):
+        if ace.get("trustee_sid") != "S-1-3-4" or "ALLOWED" not in ace.get("ace_type", ""):
+            continue
+        found = True
+        rights = _extract_acl_rights(ace)
+        if any(r in rights for r in ("GenericAll", "WriteDACL", "WriteOwner")):
+            return False  # owner retains takeover-capable rights
+    return found
+
+
 def _acl_edge_labels(mask: int, object_type: str | None) -> list[str]:
     """Return granular edge labels for an ACE's access mask and object type.
 
@@ -3034,6 +3459,10 @@ def _acl_edge_labels(mask: int, object_type: str | None) -> list[str]:
             # Shadow Credentials: use dedicated edge label for msDS-KeyCredentialLink
             if object_type == GUID_MSDS_KEY_CREDENTIAL_LINK:
                 labels.append("WriteShadowCredentials")
+            elif object_type == GUID_MSDS_ALLOWED_TO_ACT:
+                labels.append("AddAllowedToAct")
+            elif object_type == GUID_ACCOUNT_RESTRICTIONS:
+                labels.append("WriteAccountRestrictions")
             else:
                 attr_name = GUID_LABELS.get(object_type, object_type)
                 labels.append(f"WriteProperty:{attr_name}")
@@ -3049,6 +3478,7 @@ def _check_shortest_paths(
     sessions: list[dict] | None = None,
     local_group_members: list[dict] | None = None,
     azure_edges: list[dict] | None = None,
+    sql_admins: list[dict] | None = None,
 ) -> list[Finding]:
     """Check 15: Shortest attack paths to high-value targets.
 
@@ -3066,6 +3496,7 @@ def _check_shortest_paths(
         sessions=sessions,
         local_group_members=local_group_members,
         azure_edges=azure_edges,
+        sql_admins=sql_admins,
     )
 
     # Map SID -> object_class so we can keep path SOURCES to attacker-
@@ -3089,31 +3520,11 @@ def _check_shortest_paths(
         for tgt, label in edges:
             reverse_graph[tgt].add((src, label))
 
-    # Multi-source reverse BFS from all high-value targets
-    dist: dict[str, int] = {}
-    parent: dict[str, tuple[str, str]] = {}  # sid -> (next_toward_hv, edge_label)
-    nearest_hv: dict[str, str] = {}
-
-    queue: deque[tuple[str, int]] = deque()
-    for hv_sid in hv_sids:
-        dist[hv_sid] = 0
-        nearest_hv[hv_sid] = hv_sid
-        queue.append((hv_sid, 0))
-
+    # Multi-source reverse BFS from all high-value targets, bounded so forest
+    # trusts never chain through a third forest (_bounded_reach guard).
     max_depth = SHORTEST_PATH_MAX_DEPTH
-
-    while queue:
-        current, d = queue.popleft()
-        if d >= max_depth:
-            continue
-
-        for predecessor, edge_label in reverse_graph.get(current, set()):
-            if predecessor in dist:
-                continue
-            dist[predecessor] = d + 1
-            parent[predecessor] = (current, edge_label)
-            nearest_hv[predecessor] = nearest_hv[current]
-            queue.append((predecessor, d + 1))
+    dist, parent, nearest_hv, best_state = _bounded_reach(
+        reverse_graph, hv_sids, max_depth)
 
     # Report findings for reachable non-builtin, non-HV principals
     for sid in sorted(dist.keys(), key=lambda s: dist[s]):
@@ -3128,15 +3539,12 @@ def _check_shortest_paths(
         if cls and cls not in _PRINCIPAL_CLASSES:
             continue
 
-        # Reconstruct path with edge labels
+        # Reconstruct path with edge labels (state-aware, <=1 crossing)
         path_sids: list[str] = [sid]
         path_edges: list[str] = []
-        current = sid
-        while current in parent:
-            next_node, edge_label = parent[current]
+        for next_node, edge_label in _walk_parents(sid, parent, best_state):
             path_edges.append(edge_label)
             path_sids.append(next_node)
-            current = next_node
 
         path_names = [
             sid_names.get(s, _resolve_name(s, sid_map, domain))
@@ -3204,6 +3612,7 @@ def paths_to_target(
         sessions=data.get("sessions"),
         local_group_members=data.get("local_group_members"),
         azure_edges=data.get("azure_edges"),
+        sql_admins=data.get("sql_admins"),
     )
     target_sids = _resolve_owned_sids([target], objects, sid_map)
     if not target_sids:
@@ -3220,19 +3629,9 @@ def paths_to_target(
 
     findings: list[Finding] = []
     for tsid in target_sids:
-        dist: dict[str, int] = {tsid: 0}
-        parent: dict[str, tuple[str, str]] = {}
-        queue: deque[tuple[str, int]] = deque([(tsid, 0)])
-        while queue:
-            current, d = queue.popleft()
-            if d >= max_depth:
-                continue
-            for predecessor, edge_label in reverse_graph.get(current, set()):
-                if predecessor in dist:
-                    continue
-                dist[predecessor] = d + 1
-                parent[predecessor] = (current, edge_label)
-                queue.append((predecessor, d + 1))
+        # Bounded reverse BFS — forest trusts don't chain (_bounded_reach guard).
+        dist, parent, _, best_state = _bounded_reach(
+            reverse_graph, {tsid}, max_depth)
 
         target_name = sid_names.get(tsid, _resolve_name(tsid, sid_map, domain))
         for sid in sorted(dist, key=lambda s: dist[s]):
@@ -3249,12 +3648,9 @@ def paths_to_target(
 
             path_sids = [sid]
             path_edges: list[str] = []
-            current = sid
-            while current in parent:
-                next_node, edge_label = parent[current]
+            for next_node, edge_label in _walk_parents(sid, parent, best_state):
                 path_edges.append(edge_label)
                 path_sids.append(next_node)
-                current = next_node
             path_names = [sid_names.get(s, _resolve_name(s, sid_map, domain))
                           for s in path_sids]
             desc_parts = [path_names[0]]
@@ -3328,6 +3724,7 @@ def paths_to_tier_zero(
         sessions=data.get("sessions"),
         local_group_members=data.get("local_group_members"),
         azure_edges=data.get("azure_edges"),
+        sql_admins=data.get("sql_admins"),
     )
     source_sids = _resolve_owned_sids([source], objects, sid_map)
     if not source_sids:
@@ -3340,34 +3737,19 @@ def paths_to_tier_zero(
 
     findings: list[Finding] = []
     for ssid in source_sids:
-        # forward BFS from the source; first Tier-Zero node popped is nearest
-        dist: dict[str, int] = {ssid: 0}
-        parent: dict[str, tuple[str, str]] = {}
-        queue: deque[str] = deque([ssid])
-        hit: str | None = None
-        while queue:
-            cur = queue.popleft()
-            if cur in hv_sids and cur != ssid:
-                hit = cur
-                break
-            if dist[cur] >= max_depth:
-                continue
-            for nxt, label in graph.get(cur, set()):
-                if nxt not in dist:
-                    dist[nxt] = dist[cur] + 1
-                    parent[nxt] = (cur, label)
-                    queue.append(nxt)
-        if hit is None:
+        # Bounded forward BFS from the source (forest trusts don't chain); the
+        # nearest reachable Tier-Zero node is the hit.
+        dist, parent, _, best_state = _bounded_reach(graph, {ssid}, max_depth)
+        reachable_hv = [h for h in hv_sids if h in dist and h != ssid]
+        if not reachable_hv:
             continue
+        hit = min(reachable_hv, key=lambda h: dist[h])
 
         path_sids = [hit]
         path_edges: list[str] = []
-        cur = hit
-        while cur in parent:
-            prev, label = parent[cur]
+        for prev, label in _walk_parents(hit, parent, best_state):
             path_edges.append(label)
             path_sids.append(prev)
-            cur = prev
         path_sids.reverse()
         path_edges.reverse()
         path_names = [sid_names.get(s, _resolve_name(s, sid_map, domain))
@@ -3499,6 +3881,7 @@ def query_graph(
             sessions=data.get("sessions"),
             local_group_members=data.get("local_group_members"),
             azure_edges=data.get("azure_edges"),
+            sql_admins=data.get("sql_admins"),
         )
     else:
         sid_names = {o.get("object_sid"): (o.get("name") or o.get("dn", ""))
@@ -3533,6 +3916,8 @@ def query_graph(
     if reachable_from:
         sources = _resolve_owned_sids([reachable_from], objects, sid_map)
         from_set: set[str] = set()
+        # Generic reachability query (not a reported attack path): intentionally
+        # forest-unaware — it does not apply the _bounded_reach non-chaining guard.
         seen = set(sources)
         queue = deque((s, 0) for s in sources)
         while queue:
@@ -3569,6 +3954,14 @@ def _safe_pred(obj: dict, pred: str) -> bool:
         return False
 
 
+# AzureRM control edges that make an SP tier-zero when held over a whole
+# subscription or management group: full control incl. the ability to grant
+# RBAC. (AzureHound per-resource kinds like AZSubscriptionOwner are mapped to
+# these fixed labels before reaching _add_azure_edges, so matching the label
+# set + a sub/MG target-class gate is sufficient.)
+_AZURERM_TIER0_LABELS = {"AZOwner", "AZUserAccessAdministrator"}
+
+
 # ---------------------------------------------------------------------------
 # Blast radius (owned principals)
 # ---------------------------------------------------------------------------
@@ -3584,7 +3977,8 @@ def _add_azure_edges(graph, azure_edges, objects=None):
     (Tier Zero) — holding such a role == tenant compromise.
     """
     from ..utils_pkg.azure_ingestor import (
-        _HIGHVALUE_ENTRA_ROLES, _HIGHVALUE_ENTRA_ROLE_NAMES)
+        _HIGHVALUE_ENTRA_ROLES, _HIGHVALUE_ENTRA_ROLE_NAMES,
+        _APP_CREDENTIAL_ENTRA_ROLES, classify_graph_approle)
 
     tenant_sids = [o.get("object_sid") for o in (objects or [])
                    if o.get("object_class") == "azure_tenant" and o.get("object_sid")]
@@ -3598,15 +3992,141 @@ def _add_azure_edges(graph, azure_edges, objects=None):
         # Route high-value role holders to the tenant (Tier Zero). Carry the
         # role name on the edge so paths show WHICH role grants the access.
         if label in ("AZHasRole", "AZPIMEligible"):
-            props = edge.get("properties", {})
+            props = edge.get("properties") or {}
             role = props.get("roleTemplateId", "")
-            if role in _HIGHVALUE_ENTRA_ROLES:
+            # App-credential roles (App Admin / Cloud App Admin) are NOT routed
+            # straight to the tenant — they get AZAddSecret edges to privileged
+            # apps/SPs below, so a tenant path composes only when such a target
+            # exists (no over-claim). True tenant-takeover roles keep this edge.
+            # Scope gate (M1): only a tenant-wide assignment (directoryScopeId,
+            # here `dst`, == "/" or absent) grants tenant takeover — an AU/app-
+            # scoped assignment does not. Missing/empty = tenant-wide (back-compat).
+            if (role in _HIGHVALUE_ENTRA_ROLES
+                    and role not in _APP_CREDENTIAL_ENTRA_ROLES
+                    and (dst or "/") == "/"):
                 rname = (_HIGHVALUE_ENTRA_ROLE_NAMES.get(role)
                          or props.get("roleName") or "privileged role")
                 routed_label = f"{label}: {rname}"
                 for tsid in tenant_sids:
                     if src and src != tsid:
                         graph[src].add((tsid, routed_label))
+
+    # Microsoft Graph app-role escalation edges (AZMG*). A service principal
+    # holding a high-risk Graph app-role can escalate to tenant takeover; model
+    # it as traversable edges so shortest-path / Tier Zero light up the route.
+    # Matched by appRoleId GUID alone (globally unique to MS Graph), so a grant
+    # is caught even if the MS Graph resource SP object was not collected.
+    sp_app_sids = {o.get("object_sid") for o in (objects or [])
+                   if o.get("object_class") in ("aad_sp", "aad_app")
+                   and o.get("object_sid")}
+
+    # high_value_targets: aad_sp/aad_app only (you cannot add a secret to a
+    # user/group) that EITHER (a) hold a high-value directory role OR (b) hold a
+    # tenant-takeover Graph app-role. (b) is required so the chained path
+    # App.RW.All SP -> add-secret -> RoleMgmt SP -> Tenant is modeled; the set
+    # stays small (privileged principals only), so no edge explosion.
+    # Case-folded node id -> class, for resolving an AzureRM edge's target_id
+    # (an ARM path) to its node class. For sub/MG nodes object_sid IS the ARM
+    # path, so an exact (case-folded) match resolves.
+    _azrm_class = {(o.get("object_sid") or "").lower(): o.get("object_class")
+                   for o in (objects or []) if o.get("object_sid")}
+    high_value_targets: set[str] = set()
+    for edge in azure_edges or []:
+        src = edge.get("source_id", "")
+        if src not in sp_app_sids:
+            continue
+        et = edge.get("edge_type", "")
+        props = edge.get("properties") or {}
+        if et in ("AZHasRole", "AZPIMEligible"):
+            # Scope gate (M1): a scoped (AU/app) directory role does not make the
+            # SP tier-zero. Gate here only — NOT the AZAppRoleAssignment /
+            # AzureRM branches, whose target_id is a resource, not a scope.
+            if ((edge.get("target_id") or "/") == "/"
+                    and (props.get("isHighValue")
+                         or props.get("roleTemplateId") in _HIGHVALUE_ENTRA_ROLES)):
+                high_value_targets.add(src)
+        elif et == "AZAppRoleAssignment":
+            info = classify_graph_approle(props.get("appRoleId", ""))
+            if info and info["kind"] == "tenant":
+                high_value_targets.add(src)
+        elif et in _AZURERM_TIER0_LABELS:
+            # SP that is Owner / User Access Administrator over a whole
+            # subscription or management group — tier-zero via AzureRM, so a
+            # worthwhile add-secret target (an attacker who hijacks it reaches
+            # the subscription/MG). VM / RG / resource-scoped ownership and
+            # Contributor are intentionally excluded (not whole-sub control).
+            if _azrm_class.get((edge.get("target_id") or "").lower()) in (
+                    "azure_sub", "azure_mg"):
+                high_value_targets.add(src)
+
+    # High-value GROUPS: a group that itself holds a privileged directory role.
+    # Adding oneself to such a group inherits the role (AZMGAddMember target).
+    group_sids = {o.get("object_sid") for o in (objects or [])
+                  if o.get("object_class") == "aad_group" and o.get("object_sid")}
+    high_value_group_sids: set[str] = set()
+    for edge in azure_edges or []:
+        if edge.get("edge_type") not in ("AZHasRole", "AZPIMEligible"):
+            continue
+        src = edge.get("source_id", "")
+        if src not in group_sids:
+            continue
+        props = edge.get("properties") or {}
+        # Scope gate (M1): a scoped role on the group does not confer tenant-wide
+        # privilege, so joining it is not an escalation.
+        if ((edge.get("target_id") or "/") == "/"
+                and (props.get("isHighValue")
+                     or props.get("roleTemplateId") in _HIGHVALUE_ENTRA_ROLES)):
+            high_value_group_sids.add(src)
+
+    for edge in azure_edges or []:
+        if edge.get("edge_type") != "AZAppRoleAssignment":
+            continue
+        src = edge.get("source_id", "")
+        if not src:
+            continue
+        info = classify_graph_approle((edge.get("properties") or {}).get("appRoleId", ""))
+        if not info:
+            continue
+        if info["kind"] == "tenant":
+            routed = f"{info['primitive']}: {info['permission']}"
+            for tsid in tenant_sids:
+                if tsid and src != tsid:
+                    graph[src].add((tsid, routed))
+        elif info["kind"] == "addsecret":
+            # Application.ReadWrite.All grants both add-credential and add-owner
+            # to a target app/SP — both are the same takeover; surface both names.
+            for t in high_value_targets:
+                if t and t != src:
+                    graph[src].add((t, "AZMGAddSecret"))
+                    graph[src].add((t, "AZMGAddOwner"))
+        elif info["kind"] == "addmember":
+            # GroupMember/Group.ReadWrite.All: add self to a role-bearing group.
+            for g in high_value_group_sids:
+                if g and g != src:
+                    graph[src].add((g, "AZMGAddMember"))
+
+    # App-credential directory roles (Application Administrator / Cloud
+    # Application Administrator): the holder can add a credential to any app/SP
+    # and act as it. Model it precisely — AZAddSecret to each privileged app/SP
+    # (reusing high_value_targets) — so the existing SP->tenant chain completes
+    # the path only when a privileged target exists, instead of the old blanket
+    # role->tenant shortcut that over-claimed takeover.
+    for edge in azure_edges or []:
+        if edge.get("edge_type") not in ("AZHasRole", "AZPIMEligible"):
+            continue
+        src = edge.get("source_id", "")
+        if not src:
+            continue
+        role = (edge.get("properties") or {}).get("roleTemplateId", "")
+        if role not in _APP_CREDENTIAL_ENTRA_ROLES:
+            continue
+        # Scope gate (M1): a scoped App/Cloud App Admin cannot add secrets
+        # tenant-wide, so it sources no AZAddSecret edges here.
+        if (edge.get("target_id") or "/") != "/":
+            continue
+        for t in high_value_targets:
+            if t and t != src:
+                graph[src].add((t, "AZAddSecret"))
 
 
 # Attack-graph cache: keyed by id(objects), storing the input references so a
@@ -3627,12 +4147,483 @@ def clear_graph_cache() -> None:
     _GROUP_GRAPH_CACHE.clear()
 
 
+def _domain_sid_for_dn(dn: str, dc_suffix_to_sid: dict[str, str]) -> str:
+    """Resolve the owning domain SID of an object from its DN's DC= suffix.
+
+    e.g. "CN=ext,CN=System,DC=corp,DC=com" -> looks up "dc=corp,dc=com".
+    Returns "" when no collected domain matches (caller falls back).
+    """
+    suffix = ",".join(p.strip() for p in (dn or "").lower().split(",")
+                      if p.strip().startswith("dc="))
+    return dc_suffix_to_sid.get(suffix, "") if suffix else ""
+
+
+# Edges that cross a forest/external trust boundary. Forest trusts are NOT
+# transitive through a third forest, so a path may traverse at most one of
+# these; _bounded_reach enforces that. SameForestTrust is free (genuinely
+# transitive within a forest).
+_CROSS_FOREST_LABELS = {"CrossForestTrust", "AbuseTGTDelegation", "SpoofSIDHistory"}
+
+# ADCS CA-hierarchy structural edges: definitional "this CA anchors / is trusted
+# by / was signed by" relationships, emitted into the graph for visualization but
+# NOT real escalation primitives. They must never be *traversed* by pathfinding —
+# on imported data a CA/NTAuth/AIACA object carries a DACL, and composing an
+# inbound ACL edge with one of these would fabricate a path to domain compromise
+# (holding an ACL over the AD object of a root CA / NTAuth store is not itself a
+# domain-takeover primitive). Kept out of _bounded_reach and dijkstra traversal.
+_STRUCTURAL_ONLY_EDGES = frozenset({
+    "RootCAFor", "NTAuthStoreFor", "TrustedForNTAuth", "EnterpriseCAFor",
+    "IssuedSignedBy",
+})
+
+
+def _bounded_reach(
+    adjacency: dict[str, set[tuple[str, str]]],
+    sources: set[str] | list[str],
+    max_depth: int,
+) -> tuple[
+    dict[str, int],
+    dict[tuple[str, bool], tuple[str, bool, str]],
+    dict[str, str],
+    dict[str, bool],
+]:
+    """BFS over `adjacency` from `sources` that crosses at most one forest
+    boundary per path (a `_CROSS_FOREST_LABELS` edge).
+
+    Returns (dist, parent, source_of, best_state):
+      - dist: node -> min hops
+      - parent: (node, crossed) -> (prev_node, prev_crossed, edge_label)
+      - source_of: node -> which source its min-hop route came from
+      - best_state: node -> the `crossed` flag of its min-hop arrival
+
+    State is (node, crossed_boundary): a cross-forest edge is traversable only
+    while the boundary is uncrossed and then flips it, so chained forest trusts
+    (A->B->C) never compose. With the crossing constraint, shortest paths have
+    optimal substructure on (node, state), NOT on node alone — a node can sit
+    on a path in a different state than its own min-hop state — so `parent` is
+    keyed by state. Reconstruct with `_walk_parents`, which starts from
+    `best_state[node]` and follows the state chain; a node-keyed parent map
+    would splice inconsistent states and render an invalid path.
+    """
+    dist: dict[str, int] = {}
+    parent: dict[tuple[str, bool], tuple[str, bool, str]] = {}
+    source_of: dict[str, str] = {}
+    best_state: dict[str, bool] = {}
+    visited: set[tuple[str, bool]] = set()
+    queue: deque[tuple[str, int, bool]] = deque()
+    for s in sources:
+        dist[s] = 0
+        source_of[s] = s
+        best_state[s] = False
+        visited.add((s, False))
+        queue.append((s, 0, False))
+
+    while queue:
+        current, d, crossed = queue.popleft()
+        if d >= max_depth:
+            continue
+        for nxt, label in adjacency.get(current, set()):
+            if label in _STRUCTURAL_ONLY_EDGES:
+                continue  # definitional ADCS hierarchy edge, not an escalation
+            is_cross = label in _CROSS_FOREST_LABELS
+            if is_cross and crossed:
+                continue  # second forest boundary — forest trusts don't chain
+            ncrossed = crossed or is_cross
+            if (nxt, ncrossed) in visited:
+                continue
+            visited.add((nxt, ncrossed))
+            parent[(nxt, ncrossed)] = (current, crossed, label)
+            if nxt not in dist:  # first sighting (FIFO => min hops)
+                dist[nxt] = d + 1
+                source_of[nxt] = source_of[current]
+                best_state[nxt] = ncrossed
+            queue.append((nxt, d + 1, ncrossed))
+    return dist, parent, source_of, best_state
+
+
+def _walk_parents(
+    node: str,
+    parent: dict[tuple[str, bool], tuple[str, bool, str]],
+    best_state: dict[str, bool],
+) -> list[tuple[str, str]]:
+    """Reconstruct a valid route from `node` back toward its source, as an
+    ordered list of (prev_node, edge_label) pairs — the state-aware equivalent
+    of walking a node-keyed parent map. Starts from `node`'s min-hop state so
+    the returned chain honours the one-crossing rule and its length equals
+    `dist[node]`.
+    """
+    chain: list[tuple[str, str]] = []
+    cur = node
+    cr = best_state.get(node, False)
+    while (cur, cr) in parent:
+        prev_node, prev_crossed, label = parent[(cur, cr)]
+        chain.append((prev_node, label))
+        cur, cr = prev_node, prev_crossed
+    return chain
+
+
+def _add_intraforest_closure(
+    graph: dict[str, set[tuple[str, str]]], objects: list[dict],
+) -> None:
+    """Make intra-forest reachability complete.
+
+    SameForestTrust is genuinely transitive and two-way: every domain in a
+    forest reaches every other, even when a pair didn't directly enumerate each
+    other. Derive forests by union-find over existing SameForestTrust edges
+    (restricted to collected domain SIDs) and add SameForestTrust between every
+    pair in each multi-domain component. Structural only — never abuse edges.
+    """
+    domain_sids = {o.get("object_sid") for o in objects
+                   if o.get("object_class") == "domain" and o.get("object_sid")}
+    if len(domain_sids) < 2:
+        return
+
+    parent: dict[str, str] = {s: s for s in domain_sids}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    for src, edges in graph.items():
+        if src not in domain_sids:
+            continue
+        for dst, label in edges:
+            if label == "SameForestTrust" and dst in domain_sids:
+                union(src, dst)
+
+    forests: dict[str, list[str]] = defaultdict(list)
+    for s in domain_sids:
+        forests[find(s)].append(s)
+
+    for members in forests.values():
+        if len(members) < 2:
+            continue
+        for a in members:
+            for b in members:
+                if a != b:
+                    graph[a].add((b, "SameForestTrust"))
+
+
+def _add_sqladmin_edges(
+    graph: dict[str, set[tuple[str, str]]], objects: list[dict],
+    sql_admins: list[dict] | None,
+) -> None:
+    """Draw SQLAdmin edges: each MSSQL sysadmin principal -> the host computer.
+
+    A sysadmin login can run xp_cmdshell and execute code as the SQL service
+    account on the host. The principal may be a user or a group; a group node's
+    membership expands through existing MemberOf edges, so no re-expansion here.
+    Principals whose SID is not a collected object are skipped (no phantom node).
+    """
+    if not sql_admins:
+        return
+    known = {o.get("object_sid") for o in objects if o.get("object_sid")}
+    for admin in sql_admins:
+        psid = admin.get("principal_sid")
+        comp = admin.get("computer_sid")
+        if psid and comp and psid in known and comp in known and psid != comp:
+            graph[psid].add((comp, "SQLAdmin"))
+
+
+def _add_gpo_edges(
+    graph: dict[str, set[tuple[str, str]]], objects: list[dict],
+    sid_names: dict[str, str], domain_sids: list[str],
+) -> None:
+    """Draw the traversable GPO path on both live and imported collections.
+
+    - CanApplyGPO: a principal with GPO-modify rights -> the GPO node. The GPO
+      node-id is its ``object_sid`` when present (imported BloodHound data) or
+      ``GPO:<dn>`` otherwise (live-collected GPOs carry no SID).
+    - GPOAppliesTo: the GPO node -> each computer/user it actually applies to,
+      from ``compute_gpo_closure`` (OU chain + Apply-Group-Policy filtering), so
+      the edge honors security filtering rather than over-approximating.
+    - DCFor: a DC in a GPO's application scope -> the domain node, so a
+      GPO-applies-to-DC route reaches the domain (domain compromise) end-to-end.
+
+    Graph-only; the GPO-abuse Finding is produced separately by
+    ``_check_gpo_abuse``. Structural GPLink/Contains edges are left untouched.
+    """
+    from .gpo_closure import compute_gpo_closure
+
+    gpos = [o for o in objects if o.get("object_class") == "gpo" and o.get("dn")]
+    if not gpos:
+        return
+
+    member_of = _build_group_graph(objects)[0]
+    scopes = compute_gpo_closure(objects, member_of)
+    dc_sids: set[str] = set()
+
+    for gpo in gpos:
+        dn = gpo["dn"]
+        node = gpo.get("object_sid") or ("GPO:" + dn.lower())
+        sid_names[node] = (gpo.get("name") or gpo.get("displayName") or dn)
+
+        # CanApplyGPO: principals with modify rights on the GPO object.
+        for ace in gpo.get("dacl", []):
+            if "ALLOWED" not in ace.get("ace_type", ""):
+                continue
+            trustee = ace.get("trustee_sid", "")
+            if not trustee or _is_builtin(trustee):
+                continue
+            if _extract_acl_rights(ace):
+                graph[trustee].add((node, "CanApplyGPO"))
+
+        # GPOAppliesTo: the computers/users the GPO actually applies to.
+        scope = scopes.get(dn.lower())
+        if scope is None:
+            continue
+        for sid in scope.affected_computers | scope.affected_users:
+            graph[node].add((sid, "GPOAppliesTo"))
+        dc_sids |= scope.dc_sids
+
+    # DCFor: each in-scope DC -> its OWN domain node (completes the domain
+    # path). Resolve per-DC by longest-prefix so a multi-domain/forest merge
+    # attributes each DC to the domain it belongs to, not a global first.
+    for dc_sid in dc_sids:
+        dom = _adcs_domain_sid_for(dc_sid, domain_sids)
+        if dom:
+            graph[dc_sid].add((dom, "DCFor"))
+
+
+def _add_ca_host_edges(
+    graph: dict[str, set[tuple[str, str]]], objects: list[dict],
+    sid_names: dict[str, str], domain_sids: list[str],
+) -> None:
+    """Model enterprise CAs so 'own the CA host -> domain' is traversable.
+
+    - HostsCAService: the computer whose dNSHostName matches the CA host ->
+      the CA node. Hosting the CA service means SYSTEM on that box, i.e. access
+      to the CA private key.
+    - ManageCA: a principal with a golden-cert-capable right (GenericAll /
+      WriteDACL / WriteOwner) on the CA object -> the CA node.
+    - ADCSGoldenCert: the CA node -> its own domain. Controlling the CA (its
+      host or its object) forges a certificate authenticating as any principal
+      => domain compromise.
+
+    CA node-id = ``object_sid`` when present (imported BloodHound data) or
+    ``CA:<dn>`` otherwise (live pki objects carry no SID), mirroring the GPO
+    node scheme. Graph-only; the finding-sourced ADCS principal->domain edges
+    are produced separately and left untouched (additive redundancy).
+    """
+    cas = [o for o in objects if o.get("object_class") == "pki" and o.get("dn")]
+    if not cas:
+        return
+
+    # dNSHostName (lowercased) -> computer sid
+    host_to_comp: dict[str, str] = {}
+    for o in objects:
+        if o.get("object_class") != "computer":
+            continue
+        sid = o.get("object_sid")
+        host = ((o.get("properties", {}) or {}).get("dNSHostName") or "")
+        if sid and host:
+            host_to_comp[host.lower()] = sid
+
+    # dc= suffix -> domain sid, for per-CA domain attribution in merges.
+    dc_suffix_to_sid: dict[str, str] = {}
+    for o in objects:
+        if o.get("object_class") == "domain" and o.get("object_sid"):
+            suffix = ",".join(p.strip() for p in (o.get("dn", "")).lower().split(",")
+                              if p.strip().startswith("dc="))
+            if suffix:
+                dc_suffix_to_sid[suffix] = o["object_sid"]
+    sole_domain = domain_sids[0] if len(domain_sids) == 1 else ""
+    _golden_rights = {"GenericAll", "WriteDACL", "WriteOwner"}
+
+    for ca in cas:
+        dn = ca["dn"]
+        node = ca.get("object_sid") or ("CA:" + dn.lower())
+        props = ca.get("properties", {}) or {}
+        sid_names[node] = (ca.get("name") or props.get("caName") or dn)
+
+        # HostsCAService: the computer hosting the CA service -> CA node.
+        host = (props.get("dNSHostName") or "").lower()
+        comp = host_to_comp.get(host) if host else None
+        has_host = bool(comp and comp != node)
+        if has_host:
+            graph[comp].add((node, "HostsCAService"))
+
+        # Object-control route: a principal with GenericAll / WriteDACL /
+        # WriteOwner on the CA object -> CA node, labeled with the ACTUAL right
+        # (not "ManageCA" — a distinct ADCS right the principal may not hold).
+        has_controller = False
+        for ace in ca.get("dacl", []):
+            if "ALLOWED" not in ace.get("ace_type", ""):
+                continue
+            trustee = ace.get("trustee_sid", "")
+            if not trustee or _is_builtin(trustee) or trustee == node:
+                continue
+            for right in _golden_rights.intersection(_extract_acl_rights(ace)):
+                graph[trustee].add((node, right))
+                has_controller = True
+
+        # CA -> its own domain, labeled by the route that can reach it:
+        #  - ADCSGoldenCert when a host exists (SYSTEM -> CA private key -> forge).
+        #  - ADCSESC7 when object control exists (grant self ManageCA -> ESC7).
+        dom = _domain_sid_for_dn(dn, dc_suffix_to_sid) or sole_domain
+        if dom and dom != node:
+            if has_host:
+                graph[node].add((dom, "ADCSGoldenCert"))
+            if has_controller:
+                graph[node].add((dom, "ADCSESC7"))
+
+
+_ADCS_NODE_PREFIX = {"pki": "CA:", "rootca": "ROOTCA:", "aiaca": "AIACA:",
+                     "ntauthstore": "NTAUTH:"}
+
+
+def _add_adcs_structural_edges(
+    graph: dict[str, set[tuple[str, str]]], objects: list[dict],
+    sid_names: dict[str, str], domain_sids: list[str],
+) -> None:
+    """Model the ADCS CA-hierarchy backbone (BloodHound structural edges).
+
+    - RootCAFor / NTAuthStoreFor: a RootCA / NTAuthStore -> the domain it
+      anchors. Forest-wide singletons under the forest-root config partition,
+      so on live they attribute to the forest-root domain (their own DN's dc=
+      suffix); imported objects carry ``domainsid``.
+    - TrustedForNTAuth: an enterprise CA (pki) whose cert thumbprint is in the
+      NTAuthStore's trusted set -> that store.
+    - EnterpriseCAFor: a pki whose cert thumbprint matches an AIACA -> the AIACA.
+    - IssuedSignedBy: any CA whose signed-by thumbprint matches another CA's
+      cert thumbprint -> that issuer CA (no self-loop for self-signed roots).
+
+    All matching is thumbprint set-intersection; node-ids follow the CA/GPO
+    scheme (``object_sid`` on import, else ``<PREFIX>:<dn>``). Structural /
+    definitional edges (weight 1.0); no new reachability over the ESC edges.
+    """
+    cas = [o for o in objects if o.get("object_class") in _ADCS_NODE_PREFIX
+           and o.get("dn")]
+    if not cas:
+        return
+
+    dc_suffix_to_sid: dict[str, str] = {}
+    for o in objects:
+        if o.get("object_class") == "domain" and o.get("object_sid"):
+            suffix = ",".join(p.strip() for p in (o.get("dn", "")).lower().split(",")
+                              if p.strip().startswith("dc="))
+            if suffix:
+                dc_suffix_to_sid[suffix] = o["object_sid"]
+    sole_domain = domain_sids[0] if len(domain_sids) == 1 else ""
+
+    def _node(obj):
+        return obj.get("object_sid") or (_ADCS_NODE_PREFIX[obj["object_class"]]
+                                         + obj["dn"].lower())
+
+    # thumbprint -> set of CA nodes holding that cert (for issuer resolution).
+    thumb_to_node: dict[str, set[str]] = {}
+    for ca in cas:
+        node = _node(ca)
+        props = ca.get("properties", {}) or {}
+        sid_names.setdefault(node, ca.get("name") or ca["dn"])
+        for t in props.get("cert_thumbprints", []) or []:
+            thumb_to_node.setdefault(t, set()).add(node)
+
+    ntauth = [c for c in cas if c["object_class"] == "ntauthstore"]
+    aiacas = [c for c in cas if c["object_class"] == "aiaca"]
+
+    for ca in cas:
+        node = _node(ca)
+        cls = ca["object_class"]
+        props = ca.get("properties", {}) or {}
+        thumbs = set(props.get("cert_thumbprints", []) or [])
+
+        if cls in ("rootca", "ntauthstore"):
+            dom = (props.get("domainsid")
+                   or _domain_sid_for_dn(ca["dn"], dc_suffix_to_sid)
+                   or sole_domain)
+            if dom and dom != node:
+                graph[node].add((dom, "RootCAFor" if cls == "rootca"
+                                 else "NTAuthStoreFor"))
+
+        if cls == "pki" and thumbs:
+            for store in ntauth:
+                if thumbs & set((store.get("properties", {}) or {})
+                                .get("trusted_thumbprints", []) or []):
+                    graph[node].add((_node(store), "TrustedForNTAuth"))
+            for aia in aiacas:
+                if thumbs & set((aia.get("properties", {}) or {})
+                                .get("cert_thumbprints", []) or []):
+                    graph[node].add((_node(aia), "EnterpriseCAFor"))
+
+        for sb in props.get("signed_by_thumbprints", []) or []:
+            for issuer in thumb_to_node.get(sb, set()):
+                if issuer != node:
+                    graph[node].add((issuer, "IssuedSignedBy"))
+
+
+def _smsa_dn_to_sid(objects: list[dict]) -> dict[str, str]:
+    """lowercased-DN -> sid for standalone Managed Service Accounts."""
+    idx: dict[str, str] = {}
+    for o in objects:
+        if o.get("object_class") == "smsa" and o.get("object_sid") and o.get("dn"):
+            idx[o["dn"].lower()] = o["object_sid"]
+    return idx
+
+
+def _hosted_smsa_sids(computer: dict, smsa_dn_to_sid: dict[str, str]) -> set[str]:
+    """SIDs of sMSAs a computer hosts, from either collection path.
+
+    Live: ``msDS-HostServiceAccount`` holds a DN (str) or list of DNs, resolved
+    via the sMSA DN index. Import: ``hosted_smsa_sids`` holds SIDs directly.
+    """
+    props = computer.get("properties", {}) or {}
+    out: set[str] = set()
+    raw = props.get("msDS-HostServiceAccount")
+    if raw:
+        for dn in (raw if isinstance(raw, list) else [raw]):
+            if isinstance(dn, str) and dn:
+                sid = smsa_dn_to_sid.get(dn.lower())
+                if sid:
+                    out.add(sid)
+    for sid in props.get("hosted_smsa_sids", []) or []:
+        if sid:
+            out.add(sid)
+    return out
+
+
+def _add_smsa_edges(
+    graph: dict[str, set[tuple[str, str]]], objects: list[dict],
+    sid_names: dict[str, str],
+) -> None:
+    """DumpSMSAPassword: a computer hosting an sMSA -> that sMSA.
+
+    The host computer is SYSTEM on the box the sMSA runs on and can dump its
+    secret, so this is a traversable escalation edge (Computer -> sMSA) at the
+    default weight. Sourced from msDS-HostServiceAccount (live) or
+    hosted_smsa_sids (import). No edge when nothing resolves (safe no-op).
+    """
+    dn_to_sid = _smsa_dn_to_sid(objects)
+    smsa_names = {o["object_sid"]: (o.get("name") or o.get("dn"))
+                  for o in objects
+                  if o.get("object_class") == "smsa" and o.get("object_sid")}
+    for comp in objects:
+        if comp.get("object_class") != "computer":
+            continue
+        comp_sid = comp.get("object_sid")
+        if not comp_sid:
+            continue
+        for smsa_sid in _hosted_smsa_sids(comp, dn_to_sid):
+            if smsa_sid == comp_sid:
+                continue
+            graph[comp_sid].add((smsa_sid, "DumpSMSAPassword"))
+            sid_names.setdefault(smsa_sid, smsa_names.get(smsa_sid, smsa_sid))
+
+
 def _build_attack_graph(
     objects: list[dict],
     sid_map: dict[str, str] | None = None,
     sessions: list[dict] | None = None,
     local_group_members: list[dict] | None = None,
     azure_edges: list[dict] | None = None,
+    sql_admins: list[dict] | None = None,
 ) -> tuple[
     dict[str, set[tuple[str, str]]],   # forward graph: src -> {(dst, label)}
     dict[str, str],                     # sid -> display name
@@ -3657,9 +4648,10 @@ def _build_attack_graph(
     _ck = id(objects)
     _hit = _GRAPH_CACHE.get(_ck)
     if _hit is not None:
-        _o, _se, _lg, _az, _res = _hit
+        _o, _se, _lg, _az, _sa, _res = _hit
         if (_o is objects and _se is sessions
-                and _lg is local_group_members and _az is azure_edges):
+                and _lg is local_group_members and _az is azure_edges
+                and _sa is sql_admins):
             _GRAPH_CACHE.move_to_end(_ck)
             return _res
 
@@ -3683,6 +4675,7 @@ def _build_attack_graph(
         target_sid = obj.get("object_sid") or ""
         if not target_sid:
             continue
+        owner_limited = _owner_rights_limited(obj)
         for ace in obj.get("dacl", []):
             if "ALLOWED" not in ace.get("ace_type", ""):
                 continue
@@ -3694,6 +4687,9 @@ def _build_attack_graph(
             object_type = ace.get("object_type")
 
             for label in _acl_edge_labels(mask, object_type):
+                # Owner Rights (S-1-3-4) constrains a WriteOwner takeover.
+                if label == "WriteOwner" and owner_limited:
+                    label = "WriteOwnerLimitedRights"
                 graph[trustee_sid].add((target_sid, label))
 
     # Ownership edges
@@ -3701,7 +4697,8 @@ def _build_attack_graph(
         owner_sid = obj.get("owner_sid")
         target_sid = obj.get("object_sid") or ""
         if owner_sid and target_sid and owner_sid != target_sid:
-            graph[owner_sid].add((target_sid, "Owns"))
+            label = "OwnsLimitedRights" if _owner_rights_limited(obj) else "Owns"
+            graph[owner_sid].add((target_sid, label))
 
     # Constrained delegation edges: principal -> each SPN target
     # If a principal has msDS-AllowedToDelegateTo, they can impersonate
@@ -3816,13 +4813,21 @@ def _build_attack_graph(
                         graph[gpo_sid].add((obj_sid, "GPLink"))
 
     # Cross-forest trust edges: TrustedDomain objects -> domain
-    # Enables multi-forest path traversal when multiple collections are loaded
-    # Determine the local domain SID once (avoid O(n²) inner loop)
+    # Enables multi-forest path traversal when multiple collections are loaded.
+    # Determine the fallback local domain SID once, and a DC-suffix -> sid map
+    # so each trust attaches to the domain that actually enumerated it (not the
+    # first collected domain) when several domains are merged.
     local_domain_sid = ""
+    dc_suffix_to_sid: dict[str, str] = {}
     for o in objects:
         if o.get("object_class") == "domain" and o.get("object_sid"):
-            local_domain_sid = o["object_sid"]
-            break
+            if not local_domain_sid:
+                local_domain_sid = o["object_sid"]
+            dn = (o.get("dn") or "").lower()
+            suffix = ",".join(p.strip() for p in dn.split(",")
+                              if p.strip().startswith("dc="))
+            if suffix:
+                dc_suffix_to_sid[suffix] = o["object_sid"]
 
     for obj in objects:
         if obj.get("object_class") != "trusteddomain":
@@ -3832,6 +4837,10 @@ def _build_attack_graph(
         if not trust_sid:
             continue
         trust_name = obj.get("name", "")
+        # Attribute this trust to its owning domain (from the trust object's DN
+        # suffix); fall back to the first collected domain when unmatched.
+        owner_sid = _domain_sid_for_dn(obj.get("dn", ""), dc_suffix_to_sid) \
+            or local_domain_sid
         try:
             direction = int(props.get("trustDirection") or 0)
         except (ValueError, TypeError):
@@ -3840,21 +4849,36 @@ def _build_attack_graph(
             attrs = int(props.get("trustAttributes") or 0)
         except (ValueError, TypeError):
             attrs = 0
+        # trustAttributes (MS-ADTS): WITHIN_FOREST 0x20, FILTER_SIDS/
+        # QUARANTINED 0x04, CROSS_ORGANIZATION_NO_TGT_DELEGATION 0x0200.
+        within_forest = bool(attrs & 0x20)
         sid_filtering = bool(attrs & 0x04)
+        tgt_deleg_enabled = not (attrs & 0x0200)
 
         if not local_domain_sid:
             continue
 
         # Direction: 1=Inbound (they trust us), 2=Outbound (we trust them), 3=Bidirectional
-        label_suffix = ""
-        if sid_filtering:
-            label_suffix = " (SID-filtered)"
+        # Structural edge (BloodHound v7.4 — replaces TrustedBy): intra-forest
+        # trusts are SameForestTrust, everything else CrossForestTrust.
+        structural = "SameForestTrust" if within_forest else "CrossForestTrust"
 
-        if direction in (2, 3):  # We trust them: can authenticate from trusted domain
-            graph[trust_sid].add((local_domain_sid, f"TrustedBy{label_suffix}"))
+        if direction in (2, 3):  # We trust them: foreign can authenticate into us
+            graph[trust_sid].add((owner_sid, structural))
             sid_names.setdefault(trust_sid, trust_name)
-        if direction in (1, 3):  # They trust us: can access trusted domain
-            graph[local_domain_sid].add((trust_sid, f"TrustedBy{label_suffix}"))
+            # Abuse edges run foreign -> local and only across a forest/external
+            # boundary — never within a forest.
+            if not within_forest:
+                if not sid_filtering:
+                    # SID filtering off -> inject SIDHistory to impersonate
+                    # privileged principals in the trusting domain.
+                    graph[trust_sid].add((owner_sid, "SpoofSIDHistory"))
+                if tgt_deleg_enabled:
+                    # TGT delegation enabled -> coerce/relay a TGT across the
+                    # trust into the trusting domain.
+                    graph[trust_sid].add((owner_sid, "AbuseTGTDelegation"))
+        if direction in (1, 3):  # They trust us: we can access trusted domain
+            graph[owner_sid].add((trust_sid, structural))
             sid_names.setdefault(trust_sid, trust_name)
 
     # Network-collected edges (HasSession, AdminTo, CanRDP, etc.)
@@ -3869,10 +4893,19 @@ def _build_attack_graph(
     _add_adcs_edges(graph, sid_names, objects, sid_map or {})
     _add_coercion_edges(graph, objects, _domain_sids)
     _add_esc8_edges(graph, objects, _domain_sids)
+    _add_adcs_relay_edges(graph, objects, _domain_sids)
+    _add_relay_edges(graph, objects, _domain_sids, local_group_members)
     _add_azure_edges(graph, azure_edges, objects)
+    _add_intraforest_closure(graph, objects)
+    _add_sqladmin_edges(graph, objects, sql_admins)
+    _add_gpo_edges(graph, objects, sid_names, _domain_sids)
+    _add_ca_host_edges(graph, objects, sid_names, _domain_sids)
+    _add_adcs_structural_edges(graph, objects, sid_names, _domain_sids)
+    _add_smsa_edges(graph, objects, sid_names)
 
     _res = (graph, sid_names, dn_to_sid)
-    _GRAPH_CACHE[_ck] = (objects, sessions, local_group_members, azure_edges, _res)
+    _GRAPH_CACHE[_ck] = (objects, sessions, local_group_members, azure_edges,
+                         sql_admins, _res)
     _GRAPH_CACHE.move_to_end(_ck)
     while len(_GRAPH_CACHE) > _GRAPH_CACHE_MAX:
         _GRAPH_CACHE.popitem(last=False)
@@ -3953,6 +4986,7 @@ def _check_blast_radius(
     sessions: list[dict] | None = None,
     local_group_members: list[dict] | None = None,
     azure_edges: list[dict] | None = None,
+    sql_admins: list[dict] | None = None,
 ) -> list[Finding]:
     """Check 17: Blast radius analysis from owned/compromised principals.
 
@@ -3968,6 +5002,7 @@ def _check_blast_radius(
         sessions=sessions,
         local_group_members=local_group_members,
         azure_edges=azure_edges,
+        sql_admins=sql_admins,
     )
 
     # Merge sid_map into sid_names for resolution
@@ -3983,27 +5018,19 @@ def _check_blast_radius(
 
     # Per-owned BFS results
     per_owned_dist: dict[str, dict[str, int]] = {}  # owned_sid -> {reachable_sid -> depth}
-    per_owned_parent: dict[str, dict[str, tuple[str, str]]] = {}  # owned_sid -> {sid -> (prev_sid, edge_label)}
+    # owned_sid -> (state-keyed parent, best_state) for _walk_parents reconstruction
+    per_owned_parent: dict[
+        str,
+        tuple[dict[tuple[str, bool], tuple[str, bool, str]], dict[str, bool]],
+    ] = {}
 
     for o_sid in owned_sids:
-        dist: dict[str, int] = {o_sid: 0}
-        par: dict[str, tuple[str, str]] = {}
-        queue: deque[tuple[str, int]] = deque([(o_sid, 0)])
-
-        while queue:
-            current, d = queue.popleft()
-            if d >= max_depth:
-                continue
-            for neighbor, edge_label in graph.get(current, set()):
-                if neighbor in dist:
-                    continue
-                # Don't traverse into other owned nodes' subtrees as separate origins
-                dist[neighbor] = d + 1
-                par[neighbor] = (current, edge_label)
-                queue.append((neighbor, d + 1))
+        # Bounded forward BFS: crosses at most one forest boundary, so chained
+        # forest trusts never over-expand the blast radius (_bounded_reach guard).
+        dist, par, _, bstate = _bounded_reach(graph, {o_sid}, max_depth)
 
         per_owned_dist[o_sid] = dist
-        per_owned_parent[o_sid] = par
+        per_owned_parent[o_sid] = (par, bstate)
 
     # Merge into combined view for finding generation
     by_origin: dict[str, list[tuple[str, int]]] = defaultdict(list)
@@ -4015,13 +5042,9 @@ def _check_blast_radius(
 
     def _reconstruct_path(target_sid: str, owned_sid: str) -> list[tuple[str, str]]:
         """Return [(sid, edge_label), ...] from owned -> target."""
-        par = per_owned_parent[owned_sid]
+        par, bstate = per_owned_parent[owned_sid]
         path: list[tuple[str, str]] = [(target_sid, "")]
-        current = target_sid
-        while current in par:
-            prev_sid, edge_label = par[current]
-            path.append((prev_sid, edge_label))
-            current = prev_sid
+        path.extend(_walk_parents(target_sid, par, bstate))
         path.reverse()
         return path
 
@@ -5685,6 +6708,117 @@ def _check_azure_app_abuse(
     return findings
 
 
+# Concrete escalation per high-risk Graph app-role primitive (for finding copy).
+_GRAPH_APPROLE_ESCALATION = {
+    "AZMGGrantRole": "self-grant Global Administrator — tenant takeover",
+    "AZMGGrantAppRoles": ("self-grant RoleManagement.ReadWrite.Directory, then "
+                          "Global Administrator — tenant takeover"),
+    "AZMGAddSecret": ("add credentials to a privileged app/service principal and "
+                      "authenticate as it"),
+    "AZMGAddMember": ("add itself to a role-assignable group and inherit that "
+                      "group's directory role"),
+}
+
+
+def _check_azure_graph_app_roles(
+    objects: list[dict], sid_map: dict, domain: str, **kwargs: object,
+) -> list[Finding]:
+    """Service principals holding high-risk Microsoft Graph app-roles.
+
+    A grant of RoleManagement.ReadWrite.Directory, AppRoleAssignment.ReadWrite.All
+    or Application.ReadWrite.All (to the MS Graph resource) lets the holder escalate
+    to tenant takeover — directly or in one self-grant hop. Matched by appRoleId
+    GUID, so detection does not depend on the MS Graph SP object being collected.
+    One CRITICAL finding per offending service principal, deduped across grants.
+    """
+    data = kwargs.get("_full_data")
+    if not data:
+        return []
+    azure_edges = data.get("azure_edges", []) or []
+    if not azure_edges:
+        return []
+
+    from ..utils_pkg.azure_ingestor import (
+        _HIGHVALUE_ENTRA_ROLES, classify_graph_approle)
+
+    # AZMGAddMember only escalates if a role-assignable group actually holds a
+    # privileged role (same precondition as the attack-graph edge); without one
+    # there is no vector, so it must not raise a CRITICAL. Detect such groups.
+    group_sids = {o.get("object_sid") for o in objects
+                  if o.get("object_class") == "aad_group" and o.get("object_sid")}
+    has_high_value_group = any(
+        e.get("edge_type") in ("AZHasRole", "AZPIMEligible")
+        and e.get("source_id") in group_sids
+        and ((e.get("properties") or {}).get("isHighValue")
+             or (e.get("properties") or {}).get("roleTemplateId") in _HIGHVALUE_ENTRA_ROLES)
+        for e in azure_edges)
+
+    # principal sid -> {permission: primitive}, deduped per distinct permission
+    holders: dict[str, dict[str, str]] = {}
+    for edge in azure_edges:
+        if edge.get("edge_type") != "AZAppRoleAssignment":
+            continue
+        src = edge.get("source_id", "")
+        if not src:
+            continue
+        info = classify_graph_approle((edge.get("properties") or {}).get("appRoleId", ""))
+        if not info:
+            continue
+        if info["kind"] == "addmember" and not has_high_value_group:
+            continue  # no role-assignable privileged group → no escalation vector
+        holders.setdefault(src, {})[info["permission"]] = info["primitive"]
+
+    findings: list[Finding] = []
+    for src, perms in holders.items():
+        name = sid_map.get(src, src)
+        lines = [
+            f"{prim} ({perm}): {_GRAPH_APPROLE_ESCALATION.get(prim, 'tenant escalation')}"
+            for perm, prim in sorted(perms.items())
+        ]
+        findings.append(Finding(
+            category=Category.AZURE_PRIVILEGE,
+            severity=Severity.CRITICAL,
+            principal_sid=src,
+            principal_name=name,
+            target_dn=f"AZ://aad_sp/{src}",
+            target_name=name,
+            target_class="aad_sp",
+            description=(
+                f"{name} holds high-risk Microsoft Graph app-role(s) — "
+                + "; ".join(lines) +
+                ". Remove or scope these application permissions to least privilege."
+            ),
+            rights=sorted(set(perms.values())),
+            details={
+                "attack_type": "azure_graph_approle_escalation",
+                "permissions": sorted(perms.keys()),
+                "primitives": sorted(set(perms.values())),
+            },
+        ))
+    return findings
+
+
+# AzureRM RBAC edge labels that make a managed identity a high-value escalation
+# target (0.5.5.3). Generic "AZRoleAssignment" (unknown GUID) is deliberately
+# excluded — an unrecognised role is not assumed privileged.
+_HIGHVALUE_ARM_LABELS = {
+    "AZOwner", "AZContributor", "AZUserAccessAdministrator", "AZVMContributor",
+    "AZKeyVaultAdministrator", "AZKeyVaultContributor", "AZVMAdminLogin",
+    "AZAvereContributor",
+    # Data-plane reads: a vault secret/key/cert is frequently a credential.
+    "AZGetSecrets", "AZGetKeys", "AZGetCertificates",
+    # Intune admin -> SYSTEM on managed endpoints.
+    "AZExecuteCommand",
+}
+
+# Data-plane read edge -> the noun named in the finding.
+_KV_DATAPLANE_EDGE_NOUN = {
+    "AZGetSecrets": "secrets",
+    "AZGetKeys": "keys",
+    "AZGetCertificates": "certificates",
+}
+
+
 def _check_azure_managed_identity(
     objects: list[dict], sid_map: dict, domain: str, **kwargs: object,
 ) -> list[Finding]:
@@ -5703,15 +6837,20 @@ def _check_azure_managed_identity(
     if not azure_edges:
         return []
 
-    # Identities (SP / managed identity) that hold a high-value role.
+    # Identities (SP / managed identity) that hold a high-value role — either an
+    # Entra directory role (AZHasRole/AZPIMEligible, isHighValue) or a high-value
+    # AzureRM RBAC role (0.5.5.3: Contributor/Owner on a subscription, etc.).
     identity_roles: dict[str, list[str]] = {}
     for edge in azure_edges:
-        if edge.get("edge_type") not in ("AZHasRole", "AZPIMEligible"):
-            continue
-        props = edge.get("properties", {}) or {}
-        if props.get("isHighValue"):
+        etype = edge.get("edge_type")
+        if etype in ("AZHasRole", "AZPIMEligible"):
+            props = edge.get("properties", {}) or {}
+            if props.get("isHighValue"):
+                identity_roles.setdefault(edge.get("source_id", ""), []).append(
+                    props.get("roleName", "Unknown Role"))
+        elif etype in _HIGHVALUE_ARM_LABELS:
             identity_roles.setdefault(edge.get("source_id", ""), []).append(
-                props.get("roleName", "Unknown Role"))
+                etype[2:] if etype.startswith("AZ") else etype)
 
     findings: list[Finding] = []
     seen: set[tuple[str, str]] = set()
@@ -5727,7 +6866,9 @@ def _check_azure_managed_identity(
         if key in seen:
             continue
         seen.add(key)
-        roles = identity_roles[identity_id]
+        # Dedup: a high-value label that fans out one edge per target (e.g.
+        # AZExecuteCommand, one per managed device) must not repeat the role.
+        roles = sorted(set(identity_roles[identity_id]))
         resource_name = sid_map.get(resource_id, resource_id)
         identity_name = sid_map.get(identity_id, identity_id)
         mechanism = ("runs as" if etype == "AZRunsAs"
@@ -5750,6 +6891,161 @@ def _check_azure_managed_identity(
                      "edge_type": etype, "roles": roles},
         ))
 
+    return findings
+
+
+def _check_azure_keyvault_dataplane(
+    objects: list[dict], sid_map: dict, domain: str, **kwargs: object,
+) -> list[Finding]:
+    """Principals with Key Vault data-plane read access.
+
+    AZGetSecrets/AZGetKeys/AZGetCertificates mean the principal can read the
+    vault's secret values / private keys / certificates — frequently a stored
+    credential for another identity. One CRITICAL finding per (principal, vault),
+    listing which data types they can read.
+    """
+    data = kwargs.get("_full_data")
+    if not data:
+        return []
+    azure_edges = data.get("azure_edges", []) or []
+    if not azure_edges:
+        return []
+
+    name_by_id = {o.get("object_sid", ""): o.get("name", "") for o in objects}
+
+    # (principal, vault) -> set of capability nouns
+    grants: dict[tuple[str, str], set[str]] = {}
+    for edge in azure_edges:
+        noun = _KV_DATAPLANE_EDGE_NOUN.get(edge.get("edge_type", ""))
+        if not noun:
+            continue
+        src = edge.get("source_id", "")
+        vault = edge.get("target_id", "")
+        if src and vault:
+            grants.setdefault((src, vault), set()).add(noun)
+
+    findings: list[Finding] = []
+    for (src, vault), nouns in grants.items():
+        pname = sid_map.get(src, src)
+        vname = name_by_id.get(vault) or vault.rsplit("/", 1)[-1]
+        caps = sorted(nouns)
+        findings.append(Finding(
+            category=Category.AZURE_PRIVILEGE,
+            severity=Severity.CRITICAL,
+            principal_sid=src,
+            principal_name=pname,
+            target_dn=f"AZ://azure_kv/{vault}",
+            target_name=vname,
+            target_class="azure_kv",
+            description=(
+                f"{pname} has Key Vault data-plane read on {vname}: "
+                f"{', '.join(caps)}. A stored {caps[0]} value is often a "
+                "credential for another identity — scope data-plane access to "
+                "least privilege and prefer RBAC with just-in-time grants."
+            ),
+            rights=sorted(f"AZGet{n.capitalize()}" for n in nouns),
+            details={"attack_type": "azure_keyvault_dataplane",
+                     "capabilities": caps, "vault": vault},
+        ))
+    return findings
+
+
+def _check_azure_execute_command(
+    objects: list[dict], sid_map: dict, domain: str, **kwargs: object,
+) -> list[Finding]:
+    """Intune Administrators with SYSTEM code execution on managed devices.
+
+    An AZExecuteCommand edge means the principal holds Intune Administrator and
+    can push a PowerShell script / proactive-remediation to an Intune-managed
+    device, running as SYSTEM. One HIGH finding per holder, naming the number
+    of managed endpoints reachable. Cross-correlation elevates when the holder
+    is non-Tier-0 or a device hosts a privileged principal.
+    """
+    data = kwargs.get("_full_data")
+    if not data:
+        return []
+    azure_edges = data.get("azure_edges", []) or []
+    if not azure_edges:
+        return []
+
+    # holder -> set of managed device ids
+    by_holder: dict[str, set[str]] = {}
+    for edge in azure_edges:
+        if edge.get("edge_type") != "AZExecuteCommand":
+            continue
+        src = edge.get("source_id", "")
+        dev = edge.get("target_id", "")
+        if src and dev:
+            by_holder.setdefault(src, set()).add(dev)
+
+    findings: list[Finding] = []
+    for holder, devices in by_holder.items():
+        pname = sid_map.get(holder, holder)
+        n = len(devices)
+        findings.append(Finding(
+            category=Category.AZURE_PRIVILEGE,
+            severity=Severity.HIGH,
+            principal_sid=holder,
+            principal_name=pname,
+            target_dn="",
+            target_name=f"{n} managed device(s)",
+            target_class="aad_device",
+            description=(
+                f"{pname} holds Intune Administrator and can run commands as "
+                f"SYSTEM on {n} Intune-managed device(s) by pushing a script / "
+                "proactive-remediation — endpoint takeover and lateral movement. "
+                "Scope the Intune Administrator role, require PIM/just-in-time "
+                "activation, and restrict who can author remediations."
+            ),
+            rights=["AZExecuteCommand"],
+            details={"attack_type": "azure_execute_command",
+                     "device_count": n, "devices": sorted(devices)},
+        ))
+    return findings
+
+
+def _check_mssql_sqladmin(
+    objects: list[dict], sid_map: dict, domain: str, **kwargs: object,
+) -> list[Finding]:
+    """MSSQL sysadmins — code execution on the host as the SQL service account.
+
+    A member of the server ``sysadmin`` role can enable and run xp_cmdshell,
+    executing OS commands as the account the SQL Server service runs under
+    (often a privileged domain service account or LocalSystem). One HIGH
+    finding per (principal, host). Cross-correlation elevates when the sysadmin
+    is also kerberoastable or otherwise reachable.
+    """
+    data = kwargs.get("_full_data")
+    if not data:
+        return []
+    sql_admins = data.get("sql_admins", []) or []
+    findings: list[Finding] = []
+    seen: set[tuple[str, str]] = set()
+    for admin in sql_admins:
+        psid = admin.get("principal_sid", "")
+        host = admin.get("host", "")
+        if not psid or not host or (psid, host) in seen:
+            continue
+        seen.add((psid, host))
+        pname = sid_map.get(psid, admin.get("login_name") or psid)
+        findings.append(Finding(
+            category=Category.LOCAL_ACCESS,
+            severity=Severity.HIGH,
+            principal_sid=psid,
+            principal_name=pname,
+            target_dn="",
+            target_name=host,
+            target_class="computer",
+            description=(
+                f"{pname} is a member of the MSSQL sysadmin role on {host} and "
+                "can execute OS commands as the SQL Server service account via "
+                "xp_cmdshell — host code execution and lateral movement. "
+                "Remove unnecessary sysadmin logins, run SQL Server under a "
+                "low-privileged account, and keep xp_cmdshell disabled."
+            ),
+            details={"attack_type": "mssql_sqladmin", "host": host,
+                     "login_name": admin.get("login_name", "")},
+        ))
     return findings
 
 
@@ -6177,6 +7473,11 @@ def dijkstra_shortest_paths(
     def _edge_allowed(label: str) -> bool:
         ll = label.lower()
         base = ll.split(":")[0]
+        # ADCS hierarchy edges are definitional, not escalations: never traverse
+        # them unless a caller explicitly asks for them by name via include_edges.
+        if label in _STRUCTURAL_ONLY_EDGES and (
+                inc_lower is None or (ll not in inc_lower and base not in inc_lower)):
+            return False
         if inc_lower is not None:
             if ll not in inc_lower and base not in inc_lower:
                 return False
@@ -6259,6 +7560,11 @@ def filtered_bfs(
     def _edge_allowed(label: str) -> bool:
         ll = label.lower()
         base = ll.split(":")[0]
+        # ADCS hierarchy edges are definitional, not escalations: never traverse
+        # them unless a caller explicitly asks for them by name via include_edges.
+        if label in _STRUCTURAL_ONLY_EDGES and (
+                inc_lower is None or (ll not in inc_lower and base not in inc_lower)):
+            return False
         if inc_lower is not None:
             if ll not in inc_lower and base not in inc_lower:
                 return False
@@ -6515,6 +7821,89 @@ def _check_dmsa_badsuccessor(
 # Check registry
 # ---------------------------------------------------------------------------
 
+def _check_sccm(
+    objects: list[dict],
+    sid_map: dict[str, str],
+    domain: str,
+) -> list[Finding]:
+    """SCCM: identify the primary site server (Tier Zero) and flag dangerous
+    write to the System Management container (policy tamper → takeover).
+
+    F1 (MEDIUM): a corroborated primary site server — controlling it = SYSTEM
+    code execution on every managed client. F2 (CRITICAL): a non-privileged
+    principal with write on the publishing container, excluding the site server
+    itself and already-Tier-Zero principals (the expected publishers).
+    """
+    from .sccm_collect import container_writers
+
+    findings: list[Finding] = []
+    if not any(o.get("object_class", "").startswith("sccm_") for o in objects):
+        return findings
+
+    by_sid = {(o.get("object_sid") or "").upper(): o
+              for o in objects if o.get("object_sid")}
+    site_code = ""
+    for o in objects:
+        if o.get("object_class") == "sccm_site":
+            site_code = (o.get("properties") or {}).get("mSSMSSiteCode") or site_code
+
+    # F1 — primary site server(s), Tier Zero equivalent.
+    for o in objects:
+        if o.get("object_class") != "computer":
+            continue
+        if (o.get("properties") or {}).get("sccm_role") != "primary_site_server":
+            continue
+        name = o.get("name", o.get("dn", ""))
+        findings.append(Finding(
+            category=Category.SCCM_ABUSE,
+            severity=Severity.MEDIUM,
+            principal_sid=o.get("object_sid") or "",
+            principal_name=name,
+            target_dn=o.get("dn", ""),
+            target_name=name,
+            target_class="computer",
+            description=(
+                f"{name} is an SCCM primary site server"
+                + (f" (site {site_code})" if site_code else "")
+                + " — controlling it deploys code as SYSTEM to every managed "
+                "client, i.e. domain-wide compromise. Treated as Tier Zero."
+            ),
+            details={"sccm_role": "primary_site_server", "site_code": site_code},
+        ))
+
+    # F2 — dangerous write to the System Management container.
+    for sid_u, rights in container_writers(objects).items():
+        obj = by_sid.get(sid_u)
+        if obj is not None and (obj.get("properties") or {}).get("sccm_role") == "primary_site_server":
+            continue  # the site server itself — reported as F1, expected publisher
+        if is_tier_zero_sid(sid_u) or (obj is not None and is_tier_zero_object(obj)):
+            continue  # already Tier Zero (Domain Admins, etc.) — expected
+        name = _resolve_name(sid_u, sid_map, domain)
+        findings.append(Finding(
+            category=Category.SCCM_ABUSE,
+            severity=Severity.CRITICAL,
+            principal_sid=sid_u,
+            principal_name=name,
+            target_dn="",
+            target_name="System Management",
+            target_class="container",
+            description=(
+                f"{name} has {', '.join(sorted(rights))} on the SCCM System "
+                "Management container — can poison published client policy "
+                "(Network Access Account / client settings) for SYSTEM code "
+                "execution on SCCM clients, up to domain compromise. If this is "
+                "an uncorroborated primary site server (split-role deployment "
+                "where the management point is a separate host), it is the site "
+                "server itself and is Tier Zero; otherwise it is an unexpected "
+                "writer and a direct escalation path."
+            ),
+            rights=sorted(rights),
+            details={"sccm_container_write": True},
+        ))
+
+    return findings
+
+
 _CHECK_REGISTRY: list[CheckDef] = [
     CheckDef("acl", "ACL-based privilege escalation (GenericAll, WriteDACL, WriteOwner, extended rights, WriteProperty)", _check_acl_abuse),
     CheckDef("kerberoast", "Kerberoastable user accounts (SPN set on non-computer accounts)", _check_kerberoastable),
@@ -6530,10 +7919,13 @@ _CHECK_REGISTRY: list[CheckDef] = [
     CheckDef("dcsync", "DCSync / replication rights (GetChanges + GetChangesAll)", _check_dcsync),
     CheckDef("laps", "LAPS password read access (ms-Mcs-AdmPwd, ms-LAPS-Password)", _check_laps_read),
     CheckDef("gmsa", "gMSA managed password read access (msDS-ManagedPassword)", _check_gmsa_read),
+    CheckDef("smsa", "sMSA password dump via hosting computer (DumpSMSAPassword)", _check_smsa_dump),
     CheckDef("adcs", "ADCS certificate abuse (ESC1-ESC13, GoldenCert, WritePKI)", _check_adcs),
     CheckDef("certifried", "Certifried (CVE-2022-26923) — dNSHostName SAN cert abuse via MAQ", _check_certifried),
     CheckDef("dmsa", "dMSA takeover / BadSuccessor (Server 2025 delegated MSA succession)", _check_dmsa_badsuccessor),
     CheckDef("trust", "Trust and forest trust abuse paths (SIDHistory, SID filtering)", _check_trust_abuse),
+    CheckDef("ntlm-relay", "Coerce-and-relay to SMB/LDAP/LDAPS (signing/channel-binding not enforced)", _check_ntlm_relay),
+    CheckDef("sccm", "SCCM site takeover (primary site server Tier Zero, System Management container write)", _check_sccm),
     CheckDef("sessions", "Session abuse — high-value users with active sessions (credential theft risk)", _check_session_abuse),
     CheckDef("local-access", "Local group access — AdminTo, CanRDP, ExecuteDCOM, CanPSRemote edges", _check_local_access),
     CheckDef("shortest-path", "Shortest attack paths to high-value targets via graph analysis", _check_shortest_paths),
@@ -6543,7 +7935,11 @@ _CHECK_REGISTRY: list[CheckDef] = [
     CheckDef("hybrid-sync", "Synced AD users with high-value Entra roles (hybrid attack paths)", _check_hybrid_sync, category="hybrid"),
     CheckDef("azure-globaladmin", "Principals with Global Admin or equivalent Entra roles", _check_azure_globaladmin, category="azure"),
     CheckDef("azure-app-abuse", "App/SP ownership abuse paths to high-privilege roles", _check_azure_app_abuse, category="azure"),
+    CheckDef("azure-graph-approles", "Service principals with high-risk Microsoft Graph app-roles (tenant-takeover: add-secret / grant-role)", _check_azure_graph_app_roles, category="azure"),
     CheckDef("azure-managed-identity", "Managed-identity abuse — resources running as privileged identities", _check_azure_managed_identity, category="azure"),
+    CheckDef("azure-keyvault-dataplane", "Key Vault data-plane read access (secrets/keys/certificates — stored credentials)", _check_azure_keyvault_dataplane, category="azure"),
+    CheckDef("azure-execute-command", "Intune Administrators with SYSTEM code execution on managed devices (AZExecuteCommand)", _check_azure_execute_command, category="azure"),
+    CheckDef("mssql-sqladmin", "MSSQL sysadmins with host code execution via xp_cmdshell (SQLAdmin)", _check_mssql_sqladmin, category="local-access"),
     CheckDef("azure-dynamic-group", "Dynamic-group privilege abuse (rule-based membership to a privileged role)", _check_azure_dynamic_group, category="azure"),
     CheckDef("azure-conditional-access", "Conditional Access posture gaps (unenforced policies, exclusions, legacy auth, MFA)", _check_azure_conditional_access, category="azure"),
     CheckDef("azure-federation", "Federated-domain / Golden SAML exposure (external IdP token-signing)", _check_azure_federation, category="azure"),
@@ -6897,14 +8293,15 @@ _PRUNE_KEEP_CATEGORIES = {
 
 def _reachable_to_tier_zero(
     objects: list[dict], sid_map: dict[str, str], *,
-    sessions=None, local_group_members=None, azure_edges=None,
+    sessions=None, local_group_members=None, azure_edges=None, sql_admins=None,
 ) -> set[str]:
     """SIDs that can reach any Tier-Zero target — reverse BFS over the full
     attack graph (O(V+E)). Used by ``analyze(prune=True)`` to drop findings
     whose principal leads nowhere. Includes the Tier-Zero targets themselves."""
     graph, _sid_names, _ = _build_attack_graph(
         objects, sid_map=sid_map, sessions=sessions,
-        local_group_members=local_group_members, azure_edges=azure_edges)
+        local_group_members=local_group_members, azure_edges=azure_edges,
+        sql_admins=sql_admins)
     obj_class = {o.get("object_sid", ""): (o.get("object_class") or "").lower()
                  for o in objects if o.get("object_sid")}
     hv = _high_value_target_sids(objects, graph, obj_class)
@@ -7021,6 +8418,7 @@ def analyze(
     sessions = data.get("sessions")
     local_group_members = data.get("local_group_members")
     azure_edges = data.get("azure_edges")
+    sql_admins = data.get("sql_admins")
 
     # Supplement sid_map with names from all collected objects so that
     # trustee SIDs referencing collected principals always resolve.
@@ -7066,8 +8464,11 @@ def analyze(
 
     # Checks that need the full data dict (hybrid/azure checks)
     _HYBRID_CHECKS = {"hybrid-sync", "azure-globaladmin", "azure-app-abuse",
+                      "azure-graph-approles",
                       "azure-managed-identity", "azure-dynamic-group",
-                      "azure-conditional-access", "azure-admin-units"}
+                      "azure-conditional-access", "azure-admin-units",
+                      "azure-execute-command", "azure-keyvault-dataplane",
+                      "mssql-sqladmin"}
 
     # Run object-level checks first
     non_meta = [c for c in active if not c.is_meta]
@@ -7083,7 +8484,7 @@ def analyze(
                 check.func(
                     objects, sid_map, domain, owned_sids=owned_sids,
                     sessions=sessions, local_group_members=local_group_members,
-                    azure_edges=azure_edges,
+                    azure_edges=azure_edges, sql_admins=sql_admins,
                 )
             )
         elif check.name == "sessions":
@@ -7094,12 +8495,16 @@ def analyze(
             result.findings.extend(
                 check.func(objects, sid_map, domain, local_group_members=local_group_members)
             )
+        elif check.name == "ntlm-relay":
+            result.findings.extend(
+                check.func(objects, sid_map, domain, local_group_members=local_group_members)
+            )
         elif check.name == "shortest-path":
             result.findings.extend(
                 check.func(
                     objects, sid_map, domain,
                     sessions=sessions, local_group_members=local_group_members,
-                    azure_edges=azure_edges,
+                    azure_edges=azure_edges, sql_admins=sql_admins,
                 )
             )
         elif check.name in _HYBRID_CHECKS:
@@ -7132,7 +8537,8 @@ def analyze(
             progress_callback("prune (reachability)", completed, total_checks)
         reachable = _reachable_to_tier_zero(
             objects, sid_map, sessions=sessions,
-            local_group_members=local_group_members, azure_edges=azure_edges)
+            local_group_members=local_group_members, azure_edges=azure_edges,
+            sql_admins=sql_admins)
         result.findings = prune_findings(result.findings, reachable)
 
     if expand:

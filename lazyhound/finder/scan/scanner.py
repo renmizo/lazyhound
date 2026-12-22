@@ -57,8 +57,14 @@ class Scanner:
         # 1. Discover check modules
         self.registry.discover_checks()
 
-        # 2. Build LDAP connector
         conn_cfg = self.config.connection
+
+        # 1b. Entra-only: no DC configured but the loaded collection has Entra
+        # data -> run cloud posture checks without any LDAP connection.
+        if not conn_cfg.dc and self._collection_has_entra():
+            return self._run_entra_only()
+
+        # 2. Build LDAP connector
         ldap_cfg = LDAPConfig(
             server=conn_cfg.dc,
             port=conn_cfg.port,
@@ -120,6 +126,7 @@ class Scanner:
                 domain_functional_level=_extract_functional_level(root_dse),
                 forest_name=conn_cfg.domain,
                 config_naming_ctx=config_naming_ctx,
+                collection=self.collection,
             )
 
             # 5. Store scan context for --save-collection
@@ -154,12 +161,16 @@ class Scanner:
                 logger.info("Collection-aware: %d finding(s) touch Tier-Zero-reachable "
                             "principals", enriched)
 
-            # 6. Collect domain info
+            # 6. Collect domain info (+ Entra counts when the collection has them)
             result.domain_info = _collect_domain_info(ctx, conn_cfg.domain, domain_dn, domain_sid)
+            self._apply_entra_counts(result.domain_info)
         finally:
             # 7. Close LDAP — always, even on exception
             ldap.close()
 
+        return self._finalize(result)
+
+    def _finalize(self, result: ScanResult) -> ScanResult:
         # 8. Set up file logging now that we have a scan_id
         if self._scan_logger:
             self._scan_logger.scan_id = result.scan_id
@@ -188,6 +199,69 @@ class Scanner:
                 logger.warning("Failed to finalize scan log", exc_info=True)
 
         return result
+
+    # -- Entra-only scan support --
+
+    def _collection_has_entra(self) -> bool:
+        objs = (self.collection or {}).get("objects", []) or []
+        # Match the shell's detection (aad_ principals and azure_ resources) so an
+        # azure_*-only collection takes the Entra-only path instead of falling to
+        # the AD path with an empty DC.
+        return any(str(o.get("object_class", "")).startswith(("aad_", "azure_"))
+                   for o in objs)
+
+    def _entra_counts(self) -> dict[str, int]:
+        counts = {"aad_user": 0, "aad_group": 0, "aad_sp": 0, "aad_app": 0}
+        for o in (self.collection or {}).get("objects", []) or []:
+            cls = o.get("object_class")
+            if cls in counts:
+                counts[cls] += 1
+        return counts
+
+    def _apply_entra_counts(self, di: DomainInfo) -> None:
+        c = self._entra_counts()
+        di.total_entra_users = c["aad_user"]
+        di.total_entra_groups = c["aad_group"]
+        di.total_entra_sps = c["aad_sp"]
+        di.total_entra_apps = c["aad_app"]
+
+    def _build_entra_domain_info(self) -> DomainInfo:
+        di = DomainInfo()
+        for o in (self.collection or {}).get("objects", []) or []:
+            if o.get("object_class") == "azure_tenant":
+                di.domain = o.get("name") or (o.get("properties") or {}).get("displayName", "")
+                di.forest_name = di.domain
+                break
+        self._apply_entra_counts(di)
+        return di
+
+    def _run_entra_only(self) -> ScanResult:
+        """Scan the loaded Entra collection with no LDAP connection."""
+        ctx = ScanContext(ldap=None, collection=self.collection)
+        self._scan_context = ctx
+        di = self._build_entra_domain_info()
+        result = ScanResult(target_domain=di.domain, run_as_user="")
+        result.domain_info = di
+
+        scan_cfg = self.config.scan
+        entra_cats = [CheckCategory.ENTRA_PRIVILEGE, CheckCategory.ENTRA_APPS,
+                      CheckCategory.ENTRA_HYGIENE]
+        categories = entra_cats
+        if scan_cfg.categories:
+            requested = [CheckCategory(c) for c in scan_cfg.categories
+                         if c in {cat.value for cat in CheckCategory}]
+            categories = [c for c in requested if c in entra_cats] or entra_cats
+
+        result.check_results = self.registry.run_all(
+            context=ctx,
+            include=scan_cfg.include_checks or None,
+            exclude=scan_cfg.exclude_checks or None,
+            categories=categories,
+            max_workers=scan_cfg.max_workers,
+            cancel_event=self.cancel_event,
+        )
+        result.completed_at = datetime.now(timezone.utc)
+        return self._finalize(result)
 
     def _emit_reports(self, result: ScanResult) -> None:
         out = self.config.output

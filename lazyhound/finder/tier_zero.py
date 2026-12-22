@@ -73,6 +73,10 @@ def is_tier_zero_object(obj: dict, extra_rids: set[int] | None = None) -> bool:
     if obj.get("object_class") in ("azure_tenant", "azure_sub", "azure_kv") and sid:
         return True
     props = obj.get("properties", {}) or {}
+    # SCCM primary site server: controls code execution as SYSTEM on every
+    # managed client, i.e. domain-wide compromise. Tagged during SCCM analysis.
+    if props.get("sccm_role") == "primary_site_server":
+        return True
     try:
         uac = int(props.get("userAccountControl", 0))
     except (ValueError, TypeError):

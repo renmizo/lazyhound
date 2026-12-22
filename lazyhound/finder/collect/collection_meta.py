@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import Any
 
 # Suffixes we compose/strip. Order here defines display order.
-_SUFFIXES = ("+ADCS", "+Network")
+_SUFFIXES = ("+ADCS", "+Network", "+MSSQL", "+SCCM", "+Azure")
 
 
 def base_method(meta: dict[str, Any]) -> str:
@@ -48,4 +48,10 @@ def compose_collection_method(meta: dict[str, Any]) -> str:
         label += "+ADCS"
     if meta.get("network_stats"):
         label += "+Network"
+    if meta.get("mssql_stats"):
+        label += "+MSSQL"
+    if meta.get("sccm_stats"):
+        label += "+SCCM"
+    if meta.get("azure_stats"):
+        label += "+Azure"
     return label

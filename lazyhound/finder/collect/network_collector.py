@@ -711,11 +711,15 @@ class NetworkCollectionResult:
         sessions = []
         local_groups = []
         for hr in self.host_results:
+            # enumerate_* stamp target_host with the connect address (an IP
+            # once DNS resolves); relabel to the canonical hostname the crawl
+            # used so the analyzer's hostname→SID map matches.
+            label = hr.hostname
             for s in hr.sessions:
                 rec: dict[str, str] = {
                     "username": s.username,
                     "source_host": s.source_host,
-                    "target_host": s.target_host,
+                    "target_host": label,
                 }
                 if s.source_method:
                     rec["source_method"] = s.source_method
@@ -728,9 +732,18 @@ class NetworkCollectionResult:
                     "member_name": m.member_name,
                     "group_rid": m.group_rid,
                     "group_name": m.group_name,
-                    "target_host": m.target_host,
+                    "target_host": label,
                     "edge_type": RID_TO_EDGE.get(m.group_rid, "Unknown"),
                 })
+        host_posture: dict[str, Any] = {}
+        for hr in self.host_results:
+            block = {
+                "smb_signing_required": hr.smb_signing_required,
+                "webclient_running": hr.webclient_running,
+                "dc_registry": hr.dc_registry,
+            }
+            if any(v is not None for v in block.values()):
+                host_posture[hr.hostname.lower()] = block
         return {
             "hosts_total": self.hosts_total,
             "hosts_reachable": self.hosts_reachable,
@@ -739,6 +752,7 @@ class NetworkCollectionResult:
             "total_local_group_members": self.total_local_group_members,
             "sessions": sessions,
             "local_group_members": local_groups,
+            "host_posture": host_posture,
         }
 
 
@@ -1013,6 +1027,38 @@ def merge_network_into_collection(
             existing_members.append(m)
             seen_members.add(key)
     collection_data["local_group_members"] = existing_members
+
+    # Attach relay posture onto matching computer objects (per-object block,
+    # mirroring adcs_enrich.merge_adcs_into_collection). Match by the same
+    # host identity the crawl targeted (_resolve_host).
+    host_posture = net_dict.get("host_posture") or {}
+    if host_posture:
+        # Index by every identity the crawl may have used for hr.hostname
+        # (comp.dns_hostname or comp.name). Stored computers nest dNSHostName
+        # under properties and have no top-level dNSHostName, so _resolve_host
+        # (top-level only) would miss every one — mirror the analyzer's
+        # host_to_sid keys instead.
+        index: dict[str, dict] = {}
+        for o in collection_data.get("objects", []):
+            if o.get("object_class") != "computer":
+                continue
+            props = o.get("properties", {}) or {}
+            name = o.get("name") or ""
+            for key in (props.get("dNSHostName"), o.get("dNSHostName"),
+                        name, name.rstrip("$"),
+                        (props.get("sAMAccountName") or "").rstrip("$")):
+                if key:
+                    index[str(key).lower()] = o
+        for hostname, block in host_posture.items():
+            obj = index.get(hostname)
+            if obj is None:
+                continue
+            existing = obj.get("relay_posture") or {}
+            for field_name, value in block.items():
+                # Prefer a known value over None; don't clobber known with None.
+                if value is not None or field_name not in existing:
+                    existing[field_name] = value
+            obj["relay_posture"] = existing
 
     # Update meta
     meta = collection_data.get("meta", {})
